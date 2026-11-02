@@ -58,6 +58,7 @@ from pending_flush import (  # noqa: E402
     remove_pending_flush,
     requeue_exhausted_flushes,
 )
+from redact import redact_secrets  # noqa: E402
 from utils import (  # noqa: E402
     atomic_write_text,
     cli_failure_detail,
@@ -336,7 +337,9 @@ def append_to_daily_log(
             )
 
         time_str = today.strftime("%H:%M")
-        entry = f"### {section} ({time_str})\n\n{content}\n\n"
+        # Daily logs are committed to git; summaries can quote transcript
+        # commands verbatim, so scrub credentials before they hit disk.
+        entry = f"### {section} ({time_str})\n\n{redact_secrets(content)}\n\n"
 
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(entry)

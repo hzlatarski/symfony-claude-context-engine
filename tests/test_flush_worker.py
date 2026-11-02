@@ -189,6 +189,13 @@ def test_a_worker_that_dies_after_the_entry_does_not_repeat_it(worker, monkeypat
     assert worker.daily_text().count("**Context:** work") == 1
 
 
+def test_the_daily_log_holds_no_credentials(worker) -> None:
+    worker.queue("turns 1-3", 3)
+    worker.answers = ["**Context:** ran it with DB_PASSWORD=hunter2hunter2"]
+    assert flush.drain() is True
+    assert "DB_PASSWORD=[REDACTED]" in worker.daily_text()
+
+
 def test_a_failed_statistic_does_not_fail_the_job(worker, monkeypatch) -> None:
     def refuse(_mutator):
         raise PermissionError("sharing violation")

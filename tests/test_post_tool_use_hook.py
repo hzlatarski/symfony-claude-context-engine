@@ -88,6 +88,20 @@ class TestBuildDigest:
         assert len(digest["command"]) <= cap + 1  # +1 for the "…" glyph
         assert digest["command"].endswith("…")
 
+    def test_bash_command_secrets_are_redacted(self, hook_module):
+        secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        digest = hook_module.build_digest(
+            "Bash",
+            {"command": f"AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE AWS_SECRET_ACCESS_KEY={secret} aws s3 ls"},
+        )
+        assert secret not in digest["command"]
+        assert "AKIAIOSFODNN7EXAMPLE" not in digest["command"]
+        assert digest["command"].endswith("aws s3 ls")
+
+    def test_unknown_tool_string_secrets_are_redacted(self, hook_module):
+        digest = hook_module.build_digest("SomeMcpTool", {"token": "ghp_" + "a" * 36})
+        assert "ghp_" + "a" * 36 not in json.dumps(digest)
+
     def test_grep_keeps_pattern_path_mode(self, hook_module):
         digest = hook_module.build_digest(
             "Grep",
