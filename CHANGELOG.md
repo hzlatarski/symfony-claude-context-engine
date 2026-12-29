@@ -4,6 +4,13 @@ All notable changes to the Claude Context Engine — Symfony Edition are tracked
 
 The version recorded in `VERSION` at the repo root is the source of truth. The `check_update.py` helper compares it against `https://raw.githubusercontent.com/hzlatarski/symfony-claude-context-engine/main/VERSION` to surface upgrade prompts.
 
+## [0.17.1] — 2026-12-29
+
+### Security
+
+- Links that give access by themselves are removed from the tool drawer, the daily log and imported sessions too: signed S3, Google Storage, CloudFront and Azure links (the signature), and Slack, Discord, Teams, Zapier and Telegram bot links (the secret path).
+- Also missed before: links in PHP JSON (`https:\/\/`), names in markdown such as `**Password:**`, the rest of a password after `&` or `;`, and PGP private keys.
+
 ## [0.17.0] — 2026-12-29
 
 A read of the whole code base, with measurements before and after. Search results, call-graph edges and article content are the same as in 0.16.1, except where a defect below says otherwise. No reindex is needed.
