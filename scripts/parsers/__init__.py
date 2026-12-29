@@ -95,6 +95,10 @@ class FileMemo(Generic[T]):
     objects.
     """
 
+    # Files that could not be read, over all memos. Whoever keeps a result
+    # compares it before and after, to not keep one that lacks a file.
+    read_failures = 0
+
     def __init__(self) -> None:
         self._root: Path | None = None
         self._results: dict[str, tuple[Stamp, T]] = {}
@@ -111,6 +115,7 @@ class FileMemo(Generic[T]):
                 try:
                     source = (root / rel).read_bytes()
                 except OSError:
+                    FileMemo.read_failures += 1
                     continue
                 hit = (stamp, parse(source, rel))
             results[rel] = hit

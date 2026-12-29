@@ -152,6 +152,24 @@ class TestCodebaseStore:
         )
         assert rows["documents"] == ["class FooNewImplementation {}"]
 
+    def test_leftovers_of_a_run_that_died_are_hidden_and_cleaned_up(self, store):
+        rel = "src/Foo.php"
+
+        def chunk(text):
+            return {"chunk_id": f"{rel}::0", "text": text,
+                    "metadata": {"file_type": "php", "start_line": 1, "end_line": 1}}
+
+        store.replace_chunks_for_file(rel, [chunk("class FooOne {}")])
+        # The state between the two writes of a replacement.
+        store.upsert_chunk(
+            chunk_id=f"{rel}::half", rel_path=f"{rel}::pending-replacement",
+            text="class FooHalfWritten {}", metadata=chunk("")["metadata"],
+        )
+        assert [hit["text"] for hit in store.search_codebase("class Foo")] == ["class FooOne {}"]
+
+        store.replace_chunks_for_file(rel, [chunk("class FooTwo {}")])
+        assert store._codebase_collection().get()["documents"] == ["class FooTwo {}"]
+
     def test_identical_replacement_does_not_touch_the_store(self, store, monkeypatch):
         rel = "src/Idempotent.php"
         chunks = [{

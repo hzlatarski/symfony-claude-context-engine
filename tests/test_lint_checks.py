@@ -161,3 +161,45 @@ def test_quarantined_slug_cannot_leave_the_wiki(kb) -> None:
 
     assert "text of a" in text and "private" not in text
     assert covered == {"concepts/a", "concepts/../../secret", "../secret"}, "a malformed flag is dropped"
+
+
+@pytest.mark.parametrize("answer", [
+    "I cannot help with that.",
+    "Contradiction between concepts/a and concepts/b",
+    "CONTRADICTION: [a] vs [b] - names without a folder",
+])
+def test_an_answer_that_judges_nothing_keeps_the_quarantine(answer, kb, monkeypatch) -> None:
+    kb.write("a", "CLAIM")
+    saved = []
+    monkeypatch.setattr(lint, "load_contradictions", lambda: {"concepts/a"})
+    monkeypatch.setattr(lint, "save_contradictions", saved.append)
+    _fake_llm(monkeypatch, answer)
+
+    issues = asyncio.run(lint.check_contradictions())
+
+    assert issues
+    assert saved in ([], [{"concepts/a"}])
+
+
+def test_a_link_cannot_lead_out_of_the_wiki(kb, monkeypatch) -> None:
+    """``lint --fix`` writes to the files that links name."""
+    import lint_fixes
+
+    outside = kb.root.parent / "notes.md"
+    outside.write_text("mine\n", encoding="utf-8")
+    link = "concepts/../../notes"
+    kb.write("a", f"see [[{link}]]")
+    monkeypatch.setattr(lint_fixes, "KNOWLEDGE_DIR", kb.root)
+
+    assert [issue["broken_target"] for issue in lint.check_broken_links()] == [link]
+    assert lint.check_missing_backlinks() == []
+    assert lint_fixes.fix_missing_backlink({"source_slug": "concepts/a", "target_slug": link}) is False
+    assert outside.read_text(encoding="utf-8") == "mine\n"
+
+
+def test_a_repair_keeps_the_line_ends(tmp_path) -> None:
+    for content in (b"a\r\nb\r\n", b"a\nb\n"):
+        path = tmp_path / "article.md"
+        path.write_bytes(content)
+        utils.rewrite_text(path, path.read_text(encoding="utf-8").replace("a", "c"))
+        assert path.read_bytes() == content.replace(b"a", b"c")

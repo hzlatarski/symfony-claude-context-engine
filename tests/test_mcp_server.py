@@ -4,6 +4,8 @@ We test the underlying `_build_*` helpers rather than spinning up a full
 FastMCP stdio process — the FastMCP decorator layer is thin and adds no
 logic worth testing, and stdio harnesses are brittle on Windows.
 """
+from pathlib import Path
+
 from scripts import mcp_server
 
 
@@ -129,6 +131,33 @@ def test_parse_cache_uses_mtime_invalidation():
     b = cache.get_php_graph()
     # Same object reference — cache hit
     assert a is b
+
+
+def test_a_view_that_lacks_a_locked_file_is_not_kept(tmp_path, monkeypatch):
+    controllers = tmp_path / "src" / "Controller"
+    controllers.mkdir(parents=True)
+    for name in ("One", "Two"):
+        (controllers / f"{name}Controller.php").write_text(
+            f"<?php\nnamespace App\\Controller;\nclass {name}Controller {{\n"
+            f"#[Route('/{name.lower()}')]\npublic function show() {{}}\n}}\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(mcp_server, "CODE_ROOT", tmp_path)
+    cache = mcp_server.ParseCache()
+    read_bytes = Path.read_bytes
+
+    def read(path):
+        if path.name == "TwoController.php":
+            raise PermissionError("sharing violation")
+        return read_bytes(path)
+
+    def paths():
+        return [route["path"] for route in cache.get_route_map()["routes"]]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", read)
+        assert paths() == ["/one"]
+    assert paths() == ["/one", "/two"]
 
 
 def test_build_explore_php_file_bundles_api_and_deps():

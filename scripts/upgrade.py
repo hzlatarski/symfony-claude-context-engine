@@ -4,8 +4,11 @@ The order is chosen so that a failure never costs local work, and never leaves
 an upgrade that looks finished but is not:
 
     1. ``git fetch`` first. Offline, or no such branch → nothing was touched.
-    2. Stash uncommitted changes, and put a ``backup/pre-upgrade-…`` branch on
-       any commit the remote does not have.
+    2. Stop when this install holds work of its own: another branch, commits
+       the remote does not have, or uncommitted changes. Upgrades also start by
+       themselves (``auto_upgrade``), and an unattended one must not take a
+       local fix out of service. ``--replace-local`` goes ahead: uncommitted
+       changes go to a stash, commits get a ``backup/pre-upgrade-…`` branch.
     3. Note the version we came from in ``.cache/upgrading-from``. It stays
        there until every later step is done, so a run that fails half-way is
        picked up by the next one with the migrations it still owes.
@@ -23,6 +26,7 @@ the last lines say how to get stashed changes and backed-up commits back.
 
 Usage:
     uv run python scripts/upgrade.py
+    uv run python scripts/upgrade.py --replace-local  # also over local work
 """
 from __future__ import annotations
 
@@ -120,6 +124,23 @@ def _run(cmd: list[str], *, cwd: Path | None = None, check: bool = True) -> tupl
             f"Command failed (rc={proc.returncode}): {' '.join(cmd)}"
         )
     return proc.returncode, proc.stdout, proc.stderr
+
+
+def _local_work(target: str, branch: str) -> list[str]:
+    """What the reset to ``target`` would take out of use, one line each."""
+    found = []
+    current = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=_ROOT)[1].strip()
+    if current != branch:
+        found.append(f"it is on '{current}' and not on '{branch}'")
+    commits = _run(["git", "log", "--format=%h %s", f"{target}..HEAD"], cwd=_ROOT)[1].splitlines()
+    if commits:
+        found.append(f"{len(commits)} commit(s) that {target} does not have:")
+        found += [f"    {line}" for line in commits[:10]]
+    files = _run(["git", "status", "--porcelain"], cwd=_ROOT)[1].splitlines()
+    if files:
+        found.append(f"{len(files)} uncommitted file(s):")
+        found += [f"    {line}" for line in files[:10]]
+    return found
 
 
 def _ensure_clean_or_stash() -> str | None:
@@ -238,6 +259,12 @@ def main() -> int:
         default="main",
         help="Branch to reset to (default: main).",
     )
+    parser.add_argument(
+        "--replace-local",
+        action="store_true",
+        help="Upgrade even when this install has local commits or changes. They are "
+             "kept on a backup branch and in a stash, but no longer in use.",
+    )
     args = parser.parse_args()
 
     if not (_ROOT / ".git").exists():
@@ -258,6 +285,17 @@ def main() -> int:
     print(f"Memory-compiler upgrade starting (current version: {_read_version(VERSION_FILE)})")
     print(f"  Fetching {target}…", flush=True)
     _run(["git", "fetch", args.remote, args.branch], cwd=_ROOT)
+
+    if not args.replace_local:
+        local = _local_work(target, args.branch)
+        if local:
+            sys.stderr.write(
+                f"Not upgraded: {_ROOT} has work of its own. Nothing was changed.\n"
+                + "".join(f"  {line}\n" for line in local)
+                + "Publish or merge that work first. Or run this again with --replace-local: "
+                "it goes to a backup branch and a stash, and the release takes its place.\n"
+            )
+            return 5
 
     stash = backup = None
     try:

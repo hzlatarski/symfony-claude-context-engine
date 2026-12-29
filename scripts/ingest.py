@@ -103,10 +103,15 @@ def collect_files_to_ingest(
     force_all: bool = False,
     only_source: str | None = None,
     verbose: bool = False,
-) -> list[tuple[SourceGroup, Path]]:
-    """Resolve all source files, filter to new/changed ones."""
+) -> tuple[list[tuple[SourceGroup, Path]], list[str]]:
+    """Resolve all source files, filter to new/changed ones.
+
+    Returns them with the keys of the files that were set aside after repeated
+    failure: those are in no way "up to date".
+    """
     ingested_sources = state.get("ingested_sources", {})
     to_ingest: list[tuple[SourceGroup, Path]] = []
+    exhausted: list[str] = []
 
     for group in groups:
         if only_source and group.id != only_source:
@@ -129,20 +134,21 @@ def collect_files_to_ingest(
                 if should_skip_after_failures(state, key, current_hash):
                     print(f"    SKIP ({MAX_INGEST_ATTEMPTS} failed attempts, "
                           f"unchanged since): {fpath.name} — use --all to retry")
+                    exhausted.append(key)
                     continue
 
             to_ingest.append((group, fpath))
             if verbose:
                 print(f"    QUEUE: {fpath.name}")
 
-    return to_ingest
+    return to_ingest, exhausted
 
 
-def _articles_snapshot() -> dict[str, str]:
+def _articles_snapshot() -> dict[str, str | None]:
     return articles_snapshot((CONCEPTS_DIR, CONNECTIONS_DIR))
 
 
-def _articles_written_for(before: dict[str, str], rel_source: str) -> bool:
+def _articles_written_for(before: dict[str, str | None], rel_source: str) -> bool:
     return articles_written_for(before, (CONCEPTS_DIR, CONNECTIONS_DIR), rel_source)
 
 
@@ -408,7 +414,7 @@ def _run(args: argparse.Namespace) -> None:
             print(f"Available: {', '.join(valid_ids)}")
             sys.exit(1)
 
-    to_ingest = collect_files_to_ingest(
+    to_ingest, exhausted = collect_files_to_ingest(
         groups, state,
         force_all=args.all,
         only_source=args.source,
@@ -416,6 +422,11 @@ def _run(args: argparse.Namespace) -> None:
     )
 
     if not to_ingest:
+        if exhausted:
+            print(f"Nothing to ingest, but {len(exhausted)} file(s) were set aside after "
+                  f"{MAX_INGEST_ATTEMPTS} failed attempts and are NOT in the knowledge base.",
+                  file=sys.stderr)
+            sys.exit(1)
         print("Nothing to ingest — all source files are up to date.")
         return
 
@@ -528,7 +539,7 @@ def _run(args: argparse.Namespace) -> None:
             print(f"  - {name}")
         print("Their hashes were not recorded, so the next run retries them "
               f"(up to {MAX_INGEST_ATTEMPTS} attempts, then --all to force).")
-    if failed or limit_reached:
+    if failed or limit_reached or exhausted:
         sys.exit(1)
     print(f"Knowledge base: {len(articles)} articles")
 

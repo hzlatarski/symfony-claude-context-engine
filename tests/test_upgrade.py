@@ -17,6 +17,7 @@ def _prepare_main(tmp_path, monkeypatch):
     monkeypatch.setattr(upgrade, "_ROOT", root)
     monkeypatch.setattr(upgrade, "VERSION_FILE", version)
     monkeypatch.setattr(upgrade, "_state_dir", lambda: state)
+    monkeypatch.setattr(upgrade, "_local_work", lambda *_a: [])
     monkeypatch.setattr(upgrade, "_ensure_clean_or_stash", lambda: None)
     monkeypatch.setattr(upgrade, "_run", lambda *_a, **_k: (0, "", ""))
     monkeypatch.setattr(
@@ -117,8 +118,32 @@ def test_upgrade_moves_to_the_release_and_says_whose_it_was(repos) -> None:
     assert _git(install, "stash", "list") == ""
 
 
-def test_local_edits_and_local_commits_survive(repos, capsys) -> None:
+@pytest.mark.parametrize("work", ["commit", "edit", "new file", "branch"])
+def test_an_install_with_work_of_its_own_is_left_alone(repos, capsys, work) -> None:
+    """Upgrades start by themselves; a local fix must not vanish from use."""
+    upgrade, _remote, install, marker = repos
+    if work == "commit":
+        _commit(install, "mine.py", "committed = True\n")
+    elif work == "edit":
+        (install / ".gitignore").write_text(".cache/\nmine\n", encoding="utf-8")
+    elif work == "new file":
+        (install / "mine.py").write_text("untracked\n", encoding="utf-8")
+    else:
+        _git(install, "switch", "-qc", "mine")
+    before = (_git(install, "rev-parse", "HEAD"), _git(install, "status", "--porcelain"))
+
+    assert upgrade.main() == 5
+
+    assert "mine" in capsys.readouterr().err or work == "edit"
+    assert before == (_git(install, "rev-parse", "HEAD"), _git(install, "status", "--porcelain"))
+    assert (install / "VERSION").read_text(encoding="utf-8").strip() == "1.0.0"
+    assert _git(install, "stash", "list") == ""
+    assert not marker.exists()
+
+
+def test_local_edits_and_local_commits_survive(repos, capsys, monkeypatch) -> None:
     upgrade, _remote, install, _marker = repos
+    monkeypatch.setattr(sys, "argv", ["upgrade.py", "--no-deps", "--replace-local"])
     _commit(install, "mine.py", "committed = True\n")
     (install / "VERSION").write_text("1.0.0-local\n", encoding="utf-8")
     (install / "new.txt").write_text("untracked\n", encoding="utf-8")

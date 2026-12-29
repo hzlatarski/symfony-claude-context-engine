@@ -20,12 +20,36 @@ from filelock import FileLock
 # lock while it works through this queue, so the records need no lease.
 MAX_FLUSH_ATTEMPTS = 5
 
-_PENDING_GLOB = "*.md.pending.json"
+_MARKER_SUFFIX = ".pending.json"
+_PENDING_GLOB = f"*.md{_MARKER_SUFFIX}"
 _EXHAUSTED_SUFFIX = "exhausted"
 
 
 def pending_job_path(context_file: Path) -> Path:
-    return context_file.with_name(f"{context_file.name}.pending.json")
+    return context_file.with_name(f"{context_file.name}{_MARKER_SUFFIX}")
+
+
+def _context_path(marker: Path) -> Path:
+    """The context file that belongs to ``marker``, waiting or set aside.
+
+    From the marker's own name and never from the path inside the record: a
+    record that was copied from another install, or damaged, would otherwise
+    make the worker overwrite or delete a file that is not ours.
+    """
+    return marker.with_name(marker.name.split(_MARKER_SUFFIX, 1)[0])
+
+
+def _usable_record(payload: object) -> bool:
+    """True when every field has the type the worker relies on."""
+    return (
+        isinstance(payload, dict)
+        and isinstance(payload.get("session_id"), str)
+        and isinstance(payload.get("new_cursor"), int)
+        and isinstance(payload.get("transcript_archive"), str)
+        and isinstance(payload.get("context", ""), str)
+        and isinstance(payload.get("start_cursor"), (int, type(None)))
+        and isinstance(payload.get("created_at", 0.0), (int, float))
+    )
 
 
 def create_pending_flush(
@@ -35,8 +59,12 @@ def create_pending_flush(
     session_id: str,
     new_cursor: int,
     transcript_archive: Path,
+    start_cursor: int | None = None,
 ) -> Path:
-    """Publish a self-contained job, then materialize its context payload."""
+    """Publish a self-contained job, then materialize its context payload.
+
+    ``start_cursor`` is the turn that ``context`` starts at.
+    """
     state_dir.mkdir(parents=True, exist_ok=True)
     session_digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:20]
     job_id = uuid.uuid4().hex
@@ -47,6 +75,7 @@ def create_pending_flush(
         new_cursor,
         transcript_archive,
         context=context,
+        start_cursor=start_cursor,
     )
     _write_context_atomic(context_file, context)
     return context_file
@@ -93,6 +122,7 @@ def queue_pending_flush(
     transcript_archive: Path,
     *,
     context: str | None = None,
+    start_cursor: int | None = None,
     attempts: int = 0,
     created_at: float | None = None,
 ) -> Path:
@@ -111,6 +141,8 @@ def queue_pending_flush(
     }
     if context is not None:
         payload["context"] = context
+    if start_cursor is not None:
+        payload["start_cursor"] = start_cursor
     _write_payload_atomic(marker, payload)
     return marker
 
@@ -180,18 +212,12 @@ def load_pending_flushes(
     untouched for the next run. Only malformed content is quarantined.
     """
     jobs: list[tuple[Path, dict]] = []
-    required = {
-        "context_file",
-        "session_id",
-        "new_cursor",
-        "transcript_archive",
-    }
     with _queue_lock(state_dir):
         for marker in sorted(state_dir.glob(_PENDING_GLOB)):
             if marker.name in skip:
                 continue
             try:
-                raw = marker.read_text(encoding="utf-8")
+                raw = marker.read_bytes()
             except OSError as exc:
                 print(
                     f"pending flush {marker.name} unreadable, left for retry: {exc}",
@@ -203,7 +229,7 @@ def load_pending_flushes(
             except ValueError as exc:
                 _quarantine(marker, "corrupt", f"malformed record: {exc}")
                 continue
-            if not isinstance(payload, dict) or not required.issubset(payload):
+            if not _usable_record(payload):
                 _quarantine(marker, "corrupt", "incomplete record")
                 continue
 
@@ -219,7 +245,8 @@ def load_pending_flushes(
                 )
                 continue
 
-            context_file = Path(payload["context_file"])
+            context_file = _context_path(marker)
+            payload["context_file"] = str(context_file)
             if not context_file.exists():
                 if "context" not in payload:
                     _quarantine(
@@ -275,13 +302,10 @@ def remove_covered_flushes(state_dir: Path, session_id: str, cursor: int) -> int
             if payload is None or payload.get("session_id") != session_id:
                 continue
             job_cursor = payload.get("new_cursor")
-            context_file = payload.get("context_file")
             if not isinstance(job_cursor, int) or job_cursor > cursor:
                 continue
             try:
-                if isinstance(context_file, str):
-                    # Only ever a file of this queue, whatever the record says.
-                    (state_dir / Path(context_file).name).unlink(missing_ok=True)
+                _context_path(marker).unlink(missing_ok=True)
                 marker.unlink(missing_ok=True)
             except OSError as exc:
                 print(f"pending flush {marker.name} not removed: {exc}", file=sys.stderr)
@@ -291,18 +315,33 @@ def remove_covered_flushes(state_dir: Path, session_id: str, cursor: int) -> int
 
 
 def requeue_exhausted_flushes(state_dir: Path) -> int:
-    """Give every set-aside job a fresh attempt budget. Returns how many."""
+    """Give every job that gave up a fresh attempt budget. Returns how many.
+
+    Also one that still has its queue name: the job is set aside only when the
+    next worker looks at it, and that would be right after this call.
+    """
     requeued = 0
     with _queue_lock(state_dir):
-        for marker in sorted(state_dir.glob(f"{_PENDING_GLOB}.{_EXHAUSTED_SUFFIX}")):
+        markers = [
+            *state_dir.glob(_PENDING_GLOB),
+            *state_dir.glob(f"{_PENDING_GLOB}.{_EXHAUSTED_SUFFIX}"),
+        ]
+        for marker in sorted(markers):
             payload = _read_payload(marker)
             target = marker.with_name(marker.name.removesuffix(f".{_EXHAUSTED_SUFFIX}"))
-            if payload is None or target.exists():
+            if payload is None:
+                continue
+            if target == marker:
+                attempts = payload.get("attempts", 0)
+                if not isinstance(attempts, int) or attempts < MAX_FLUSH_ATTEMPTS:
+                    continue
+            elif target.exists():
                 continue
             payload["attempts"] = 0
             try:
                 _write_payload_atomic(target, payload)
-                marker.unlink(missing_ok=True)
+                if target != marker:
+                    marker.unlink(missing_ok=True)
             except OSError as exc:
                 print(f"pending flush {marker.name} not requeued: {exc}", file=sys.stderr)
                 continue

@@ -968,7 +968,7 @@ Inspired by [gstack](https://github.com/garrytan/gstack)'s upgrade flow. The eng
    - silence (offline / up-to-date / snoozed / disabled)
 3. **`hooks/session-start.py`** injects the notice as `## Memory Compiler Update Available` into the session context. The agent reads it and runs `/memory-compiler-upgrade`.
 4. **`/memory-compiler-upgrade` skill** (installed at `~/.claude/skills/memory-compiler-upgrade/SKILL.md`) prompts via `AskUserQuestion` with four options:
-   - **Yes, upgrade now** — runs `scripts/upgrade.py` (`git fetch`, stash, backup branch for unpushed commits, `reset --hard origin/main`, `uv sync`, migrations)
+   - **Yes, upgrade now** — runs `scripts/upgrade.py` (`git fetch`, `reset --hard origin/main`, `uv sync`, migrations). An install with work of its own (another branch, commits that are not on the remote, uncommitted files) is left alone: exit code 5
    - **Always keep me up to date** — sets `auto_upgrade: true` in `~/.memory-compiler/config.json`, then upgrades
    - **Not now** — snoozes with escalating backoff (24h → 48h → 1 week)
    - **Never ask again** — sets `update_check: false`; re-enable with `MEMORY_COMPILER_UPDATE_CHECK=1`
@@ -995,6 +995,10 @@ uv run python scripts/check_update.py --force
 
 # Force a non-interactive upgrade (skips the AskUserQuestion prompt)
 uv run python scripts/upgrade.py
+
+# Also when the install has local commits or changes. They are kept on a
+# backup branch and in a stash, but the release takes their place.
+uv run python scripts/upgrade.py --replace-local
 ```
 
 ### Env overrides

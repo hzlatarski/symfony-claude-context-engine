@@ -102,6 +102,13 @@ def test_just_upgraded_is_reported_to_the_upgraded_project_only(install, remote)
     assert check_update.probe() == "JUST_UPGRADED 1.0.0 1.1.0"
 
 
+def test_an_upgrade_that_stopped_half_way_is_offered_again(install, remote):
+    root = install("1.1.0")
+    (root / ".cache").mkdir()
+    (root / ".cache" / "upgrading-from").write_text("1.0.0", encoding="utf-8")
+    assert check_update.probe() == "UPGRADE_AVAILABLE 1.0.0 1.1.0"
+
+
 def test_a_marker_written_by_an_older_upgrade_still_works(install, remote):
     install("1.1.0")
     install.state.mkdir()

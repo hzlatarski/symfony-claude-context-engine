@@ -208,6 +208,13 @@ def atomic_write_text(path: Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def rewrite_text(path: Path, text: str) -> None:
+    """Replace the text of an existing file in one step, keeping its line ends."""
+    if b"\r\n" in path.read_bytes():
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    atomic_write_text(path, text)
+
+
 def _replace_file(source: Path, target: Path) -> None:
     """``os.replace``, waiting out a reader that has ``target`` open on Windows."""
     for wait in (0.05, 0.1, 0.2, 0.4):
@@ -219,8 +226,8 @@ def _replace_file(source: Path, target: Path) -> None:
     os.replace(source, target)
 
 
-def cli_failure_detail(result, limit: int = 500) -> str:
-    """What a failed ``claude`` call said, stdout first.
+def cli_failure_detail(result, limit: int | None = 500) -> str:
+    """What a failed ``claude`` call said, stdout first. ``limit=None`` keeps all of it.
 
     The CLI prints the reason ("Prompt is too long", "You've hit your session
     limit") on stdout and unrelated warnings on stderr. Showing only the first
@@ -235,9 +242,13 @@ _USAGE_LIMIT_RE = re.compile(
 )
 
 
-def is_usage_limit(detail: str) -> bool:
-    """True when a failed ``claude`` call means "try again later", not "bad input"."""
-    return _USAGE_LIMIT_RE.search(detail) is not None
+def hit_usage_limit(result) -> bool:
+    """True when a failed ``claude`` call means "try again later", not "bad input".
+
+    Looks at everything the call printed: a few long warnings in front of the
+    reason would push it out of the shortened text that goes to the log.
+    """
+    return _USAGE_LIMIT_RE.search(cli_failure_detail(result, limit=None)) is not None
 
 
 def make_stdout_unicode_safe() -> None:
@@ -477,7 +488,9 @@ def extract_typed_wikilinks(content: str) -> list[tuple[str, str | None]]:
 
 
 def wiki_article_exists(link: str) -> bool:
-    """Check if a wikilinked article exists on disk."""
+    """Check if a wikilinked article exists on disk, inside the knowledge base."""
+    if ".." in link.replace("\\", "/").split("/"):
+        return False
     path = KNOWLEDGE_DIR / f"{link}.md"
     return path.exists()
 

@@ -12,6 +12,7 @@ import threading
 import pytest
 from filelock import FileLock
 
+import utils
 from scripts import flush_cursor
 from scripts.transcript import extract_conversation_context
 
@@ -45,11 +46,40 @@ class TestCursorStore:
         flush_cursor.save_cursor("s1", 40, sf)
         assert flush_cursor.load_cursor("s1", sf) == 100
 
+    def test_an_unreadable_file_is_not_an_empty_one(self, tmp_path, monkeypatch):
+        """Saving over it would forget every other session's cursor."""
+        sf = tmp_path / "cursors.json"
+        flush_cursor.save_cursor("other", 7, sf)
+        read_bytes = type(sf).read_bytes
+        monkeypatch.setattr(flush_cursor.time, "sleep", lambda _s: None)
+
+        def failing(times):
+            left = [times]
+
+            def read(path):
+                if path == sf and left[0]:
+                    left[0] -= 1
+                    raise PermissionError("sharing violation")
+                return read_bytes(path)
+
+            return read
+
+        monkeypatch.setattr(type(sf), "read_bytes", failing(99))
+        with pytest.raises(PermissionError):
+            flush_cursor.load_cursor("other", sf)
+        with pytest.raises(PermissionError):
+            flush_cursor.save_cursor("mine", 3, sf)
+
+        monkeypatch.setattr(type(sf), "read_bytes", failing(2))
+        flush_cursor.save_cursor("mine", 3, sf)
+        assert flush_cursor.load_cursor("other", sf) == 7
+        assert flush_cursor.load_cursor("mine", sf) == 3
+
     def test_cursor_is_fsynced_before_atomic_publish(self, tmp_path, monkeypatch):
         events = []
-        real_replace = flush_cursor.os.replace
+        real_replace = utils.os.replace
         monkeypatch.setattr(
-            flush_cursor.os,
+            utils.os,
             "fsync",
             lambda _fd: events.append("fsync"),
         )
@@ -58,7 +88,7 @@ class TestCursorStore:
             events.append("replace")
             real_replace(source, target)
 
-        monkeypatch.setattr(flush_cursor.os, "replace", recording_replace)
+        monkeypatch.setattr(utils.os, "replace", recording_replace)
 
         flush_cursor.save_cursor("s1", 10, tmp_path / "cursors.json")
 

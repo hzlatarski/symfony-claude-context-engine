@@ -92,6 +92,34 @@ def test_path_per_locale_and_class_prefixes(tmp_path):
     ]
 
 
+def test_locales_of_prefix_and_path_are_not_mixed(tmp_path):
+    body = """
+    #[Route(['en' => '/about', 'bg' => '/za-nas'])]
+    public function about() {}
+    #[Route('/faq')]
+    public function faq() {}
+"""
+    routes = _routes(tmp_path, body, header="#[Route(['en' => '/en', 'bg' => '/bg'])]")
+    assert [r["path"] for r in routes] == ["/en/about", "/bg/za-nas", "/en/faq", "/bg/faq"]
+
+
+def test_routes_of_an_invokable_controller(tmp_path):
+    header = "#[Route('/thing', name: 'thing', methods: ['GET'])]\n#[Route('/old-thing')]"
+    body = """
+    public function __construct(private readonly BillingService $billing) {}
+    public function __invoke() { return $this->render('thing.html.twig'); }
+"""
+    routes = _routes(tmp_path, body, header)
+    assert [(r["path"], r["name"], r["methods"], r["action"], r["template"]) for r in routes] == [
+        ("/thing", "thing", ["GET"], "__invoke", "thing.html.twig"),
+        ("/old-thing", None, [], "__invoke", "thing.html.twig"),
+    ]
+
+    # With a route on a method, the one above the class is a prefix again.
+    routes = _routes(tmp_path, body + "#[Route('/list')]\npublic function list() {}", header)
+    assert [(r["path"], r["action"]) for r in routes] == [("/thing/list", "list")]
+
+
 def test_route_without_methods_accepts_any(tmp_path):
     routes = _routes(tmp_path, "#[Route('/any')]\npublic function any() {}")
     assert routes[0]["methods"] == []

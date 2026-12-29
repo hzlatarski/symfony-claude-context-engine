@@ -331,20 +331,36 @@ def reindex_all(force: bool = False, progress_callback=None) -> tuple[int, int]:
     total = len(files)
     skipped = 0
     hash_updates: dict[str, str] = {}
-    changed: list[tuple[Path, bytes, str]] = []
+    changed: list[Path] = []
 
     def report(rel: str) -> None:
         if progress_callback:
             progress_callback(skipped + len(hash_updates), total, rel)
 
+    def read(path: Path, rel: str) -> bytes | None:
+        try:
+            return path.read_bytes()
+        except OSError as e:
+            # Deleted or locked since the scan. The next run looks again.
+            print(f"  skip (cannot read): {rel}: {e}", file=sys.stderr)
+            return None
+
     def index_changed() -> None:
         if not changed:
             return
+        nonlocal skipped
         with chroma_client.write_session(config.CHROMA_COLLECTION_CODEBASE):
-            for path, source, digest in changed:
+            for path in changed:
                 rel = _rel(path)
+                # Read here, with the write lock held: the watcher may have
+                # indexed a newer version since the file was found changed.
+                source = read(path, rel)
+                if source is None:
+                    skipped += 1
+                    report(rel)
+                    continue
                 n = _index_source(path, source)
-                hash_updates[rel] = digest
+                hash_updates[rel] = content_hash(source)
                 report(rel)
                 if not progress_callback:
                     print(f"  [{len(hash_updates)}] {n} chunks  {rel}")
@@ -353,18 +369,12 @@ def reindex_all(force: bool = False, progress_callback=None) -> tuple[int, int]:
     try:
         for _ftype, path in files:
             rel = _rel(path)
-            try:
-                source = path.read_bytes()
-            except OSError as e:
-                # Deleted or locked since the scan. The next run looks again.
-                print(f"  skip (cannot read): {rel}: {e}", file=sys.stderr)
-                source = None
-            h = content_hash(source) if source is not None else None
-            if source is None or (not force and hashes.get(rel) == h):
+            source = read(path, rel)
+            if source is None or (not force and hashes.get(rel) == content_hash(source)):
                 skipped += 1
                 report(rel)
                 continue
-            changed.append((path, source, h))
+            changed.append(path)
             if len(changed) >= FILES_PER_SESSION:
                 index_changed()
         index_changed()
@@ -402,15 +412,18 @@ def reindex_single(path_str: str) -> int:
     if path.suffix.lower() not in _supported_extensions():
         return 0
 
-    source = path.read_bytes()
-    n = _index_source(path, source)
     rel = _rel(path)
-    digest = content_hash(source)
+    # Read, write and record under one lock, so that a full index run at the
+    # same time cannot put older chunks under this version's hash.
+    with chroma_client.write_session(config.CHROMA_COLLECTION_CODEBASE):
+        source = path.read_bytes()
+        n = _index_source(path, source)
+        digest = content_hash(source)
 
-    def persist_hash(current: dict) -> None:
-        current.setdefault("codebase_hashes", {})[rel] = digest
+        def persist_hash(current: dict) -> None:
+            current.setdefault("codebase_hashes", {})[rel] = digest
 
-    update_state(persist_hash)
+        update_state(persist_hash)
     print(f"  indexed {n} chunks: {rel}")
 
     return n

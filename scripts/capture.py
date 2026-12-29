@@ -86,7 +86,12 @@ def capture(event: str, job_prefix: str, log_tag: str) -> int:
 
     # Only the turns this session has not flushed yet: a long session compacts
     # several times, and an earlier flush already covered everything up to here.
-    cursor = load_cursor(session_id)
+    try:
+        cursor = load_cursor(session_id)
+    except OSError as exc:
+        # From the first turn, then: the worker cuts off what is done already.
+        logging.warning("Turn cursor not readable, queueing the whole session: %s", exc)
+        cursor = 0
     try:
         context, total_turns, turn_count = extract_conversation_context(
             transcript_archive, start_turn=cursor
@@ -98,7 +103,8 @@ def capture(event: str, job_prefix: str, log_tag: str) -> int:
 
     try:
         context_file = create_pending_flush(
-            STATE_DIR, job_prefix, context, session_id, total_turns, transcript_archive
+            STATE_DIR, job_prefix, context, session_id, total_turns, transcript_archive,
+            start_cursor=cursor,
         )
     except OSError as exc:
         return _failure("Failed to persist pending flush: %s", exc)

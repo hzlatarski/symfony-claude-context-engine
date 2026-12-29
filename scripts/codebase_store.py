@@ -24,6 +24,8 @@ from config import CHROMA_COLLECTION_CODEBASE
 
 _lock = chroma_client.lock
 CHROMA_UPSERT_BATCH_SIZE = 256
+# On the path of a new chunk until all chunks of its file are written.
+_PENDING_SUFFIX = "::pending-replacement"
 
 
 def _get_client():
@@ -90,7 +92,7 @@ def replace_chunks_for_file(
     A chunk that did not change is not touched, and one that only moved (new
     line numbers) keeps its vector.
     """
-    pending_path = f"{rel_path}::pending-replacement"
+    pending_path = f"{rel_path}{_PENDING_SUFFIX}"
     prepared: list[tuple[str, str, dict[str, Any]]] = []
     for chunk in chunks:
         text = chunk["text"]
@@ -116,14 +118,17 @@ def replace_chunks_for_file(
 
     with chroma_client.write_session(CHROMA_COLLECTION_CODEBASE):
         collection = _codebase_collection()
+        # With what a run that died between the two writes below left behind.
         old = collection.get(
-            where={"rel_path": {"$eq": rel_path}},
-            include=["documents", "embeddings"],
+            where={"rel_path": {"$in": [rel_path, pending_path]}},
+            include=["documents", "embeddings", "metadatas"],
         )
-        old_ids = set(old["ids"])
-        fresh = [item for item in prepared if item[0] not in old_ids]
+        live_ids = {
+            id_ for id_, meta in zip(old["ids"], old["metadatas"]) if meta["rel_path"] == rel_path
+        }
+        fresh = [item for item in prepared if item[0] not in live_ids]
         fresh_ids = [item[0] for item in fresh]
-        stale_ids = list(old_ids - {item[0] for item in prepared})
+        stale_ids = list(set(old["ids"]) - {item[0] for item in prepared})
         try:
             if fresh:
                 _upsert_prepared_chunks(fresh, dict(zip(old["documents"], old["embeddings"])))
@@ -152,7 +157,11 @@ def search_codebase(
             n_results=limit,
             where=where,
         )
-    return _flatten_results(result)
+    # A chunk that is not in place yet: its file still has the old ones, or the
+    # run that wrote it died and the next index run cleans up.
+    return [
+        hit for hit in _flatten_results(result) if not hit["rel_path"].endswith(_PENDING_SUFFIX)
+    ]
 
 
 def _flatten_results(result: dict[str, Any]) -> list[dict[str, Any]]:

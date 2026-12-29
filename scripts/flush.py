@@ -25,6 +25,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -61,7 +62,7 @@ from utils import (  # noqa: E402
     atomic_write_text,
     cli_failure_detail,
     daily_file_lock_path,
-    is_usage_limit,
+    hit_usage_limit,
 )
 
 # Set up file-based logging so we can verify the background process ran.
@@ -308,10 +309,15 @@ def _repair_stale_daily_index() -> None:
         logging.info("Repaired the daily index for %s", daily_name)
 
 
-def append_to_daily_log(content: str, section: str = "Session") -> None:
+def append_to_daily_log(
+    content: str,
+    section: str = "Session",
+    on_written: Callable[[], None] | None = None,
+) -> None:
     """Append content to today's daily log.
 
-    After the append, re-chunk and re-embed the whole daily file into
+    ``on_written`` runs as soon as the entry is safely on disk, before the slow
+    part. After the append, re-chunk and re-embed the whole daily file into
     ChromaDB's daily_chunks collection so the verbatim drawer layer
     stays in sync with the raw text. Embedding failures are swallowed
     with a warning — flush runs as a detached background process and
@@ -336,6 +342,8 @@ def append_to_daily_log(content: str, section: str = "Session") -> None:
             f.write(entry)
             f.flush()
             os.fsync(f.fileno())
+        if on_written is not None:
+            on_written()
 
         # The date-wide lock keeps append and replacement indexing mutually
         # exclusive, so an older snapshot cannot win the Chroma write after a
@@ -421,6 +429,23 @@ USAGE_LIMIT_ERROR = "FLUSH_ERROR: usage limit reached"
 FLUSH_PART_MAX_CHARS = 300_000
 
 
+_SECTION_RE = re.compile(r"^\*\*[A-Z][\w /&-]*:\*\*", re.MULTILINE)
+
+
+def _worth_saving(response: str) -> str:
+    """The log entry in an answer; "" when it says that nothing is worth saving.
+
+    ``FLUSH_OK`` counts at the start only: sessions that work on this compiler
+    mention the word all the time, and the cursor moves past an "OK" window for
+    good. For the same reason an entry that follows the word is kept.
+    """
+    text = response.strip()
+    if not text.startswith("FLUSH_OK"):
+        return text
+    section = _SECTION_RE.search(text)
+    return text[section.start():] if section else ""
+
+
 def split_flush_context(context: str, max_chars: int | None = None) -> list[str]:
     """Split a context into parts of at most ``max_chars``, preferring blank-line breaks."""
     if max_chars is None:
@@ -473,8 +498,9 @@ async def run_flush(context: str, tool_events_text: str = "") -> tuple[str, floa
             return stripped, 0.0
         if stripped.startswith("FLUSH_ERROR"):
             return f"{stripped} (part {number} of {len(parts)})", 0.0
-        if not stripped.startswith("FLUSH_OK"):
-            summaries.append((number, stripped))
+        entry = _worth_saving(stripped)
+        if entry:
+            summaries.append((number, entry))
     if not summaries:
         return "FLUSH_OK", 0.0
 
@@ -618,7 +644,7 @@ FLUSH_OK)."""
     if result.returncode != 0:
         detail = cli_failure_detail(result)
         logging.error("claude CLI exited %d — %s", result.returncode, detail)
-        if is_usage_limit(detail):
+        if hit_usage_limit(result):
             return USAGE_LIMIT_ERROR, 0.0
         return f"FLUSH_ERROR: claude CLI exited {result.returncode}", 0.0
 
@@ -735,12 +761,18 @@ class Outcome(Enum):
 
 
 def _unflushed_window(
-    context: str, archive: Path | None, new_cursor: int | None, already: int,
+    context: str,
+    archive: Path | None,
+    new_cursor: int | None,
+    already: int,
+    start_cursor: int | None = None,
 ) -> tuple[str, int | None]:
     """The turns past the cursor, read again from the archive when possible.
 
-    The stored context was cut when the hook fired. If another job of the same
-    session finished in between, its first part is already summarized.
+    The stored context was cut when the hook fired, at ``start_cursor``. If
+    another job of the same session finished in between, its first part is
+    already summarized, and without the archive it cannot be cut off: then this
+    raises, and the job is tried again later.
     """
     if archive is None or new_cursor is None or already <= 0:
         return context, new_cursor
@@ -749,6 +781,8 @@ def _unflushed_window(
 
         fresh, total_turns, _ = extract_conversation_context(archive, start_turn=already)
     except Exception as exc:
+        if start_cursor is not None and start_cursor < already:
+            raise
         logging.warning("Using the stored context; archive not readable: %s", exc)
         return context, new_cursor
     if total_turns < new_cursor:
@@ -793,32 +827,34 @@ def _tool_events_text(session_id: str) -> str:
     return text
 
 
-def _summarize(session_id: str, context: str) -> Outcome:
-    """Write the summary of ``context`` to the daily log."""
+def _summarize(session_id: str, context: str, mark_done: Callable[[], None]) -> Outcome:
+    """Write the summary of ``context`` to the daily log.
+
+    ``mark_done`` records that these turns are summarized. It runs right after
+    the entry is on disk: a worker that dies during the indexing or bookkeeping
+    that follows must not summarize the same turns again.
+    """
     logging.info("Flushing session %s: %d chars", session_id, len(context))
     tool_events_text = _tool_events_text(session_id)
     response, flush_cost = asyncio.run(run_flush(context, tool_events_text))
 
     # Sentinels are matched as a PREFIX of the stripped response, not as a
-    # substring of it. A substring test throws away any real summary that merely
-    # *mentions* the sentinel — and sessions that work on this compiler discuss
-    # FLUSH_OK / FLUSH_ERROR by name constantly. Combined with the turn cursor
-    # (which advances past a FLUSH_OK window) a false positive here would mark
-    # those turns permanently flushed while storing nothing.
-    #
-    # Neither sentinel reaches the daily log: it is the source that compile.py
-    # reads, and "nothing happened" is not knowledge.
+    # substring of it: a real summary may well *mention* one of them. Neither
+    # reaches the daily log: it is the source that compile.py reads, and
+    # "nothing happened" is not knowledge.
     stripped = response.strip()
-    if stripped.startswith("FLUSH_OK"):
-        result = "FLUSH_OK"
-        logging.info("Result: FLUSH_OK")
-    elif stripped.startswith("FLUSH_ERROR"):
+    entry = _worth_saving(stripped)
+    if stripped.startswith("FLUSH_ERROR"):
         result = "error"
         logging.error("Result: %s", stripped)
+    elif not entry:
+        result = "FLUSH_OK"
+        mark_done()
+        logging.info("Result: FLUSH_OK")
     else:
         result = "saved"
-        response = append_exact_references(response, context + "\n" + tool_events_text)
-        append_to_daily_log(response, "Session")
+        response = append_exact_references(entry, context + "\n" + tool_events_text)
+        append_to_daily_log(response, "Session", on_written=mark_done)
         logging.info("Result: saved to daily log (%d chars)", len(response))
 
         # Update wip.md only when the flush surfaced real in-flight work.
@@ -845,7 +881,10 @@ def _summarize(session_id: str, context: str) -> Outcome:
             "result": result,
         })
 
-    update_flush_state(record_flush)
+    try:
+        update_flush_state(record_flush)
+    except (OSError, ValueError) as exc:  # statistics only; the turns are done
+        logging.warning("Could not record the flush in %s: %s", STATE_FILE.name, exc)
     if result != "error":
         return Outcome.DONE
     return Outcome.LIMIT if stripped == USAGE_LIMIT_ERROR else Outcome.FAILED
@@ -856,6 +895,7 @@ def flush_job(
     session_id: str,
     new_cursor: int | None = None,
     archive: Path | None = None,
+    start_cursor: int | None = None,
 ) -> Outcome:
     """Summarize one session's fresh turns and index its transcript.
 
@@ -880,16 +920,23 @@ def flush_job(
                 session_id, already, new_cursor,
             )
         else:
-            context, new_cursor = _unflushed_window(
-                context_file.read_text(encoding="utf-8").strip(), archive, new_cursor, already
+            context, end = _unflushed_window(
+                context_file.read_text(encoding="utf-8").strip(),
+                archive, new_cursor, already, start_cursor,
             )
-            if context:
-                summary = _summarize(session_id, context)
-            # Skipped on failure: those turns were never summarized, so they
+            new_cursor = end
+
+            def mark_done() -> None:
+                if end is not None:
+                    save_cursor(session_id, end)
+                    logging.info("Advanced turn cursor for %s to %d", session_id, end)
+
+            # Not called on failure: those turns were never summarized, so they
             # must stay eligible for the next attempt.
-            if summary is Outcome.DONE and new_cursor is not None:
-                save_cursor(session_id, new_cursor)
-                logging.info("Advanced turn cursor for %s to %d", session_id, new_cursor)
+            if context:
+                summary = _summarize(session_id, context, mark_done)
+            else:
+                mark_done()
 
         indexed = Outcome.DONE if archive is None else _index_transcript(archive, session_id)
         for outcome in (summary, indexed):
@@ -915,7 +962,7 @@ def _run_job(job: dict) -> Outcome:
     try:
         outcome = flush_job(
             context_file, job["session_id"], job.get("new_cursor"),
-            Path(archive) if archive else None,
+            Path(archive) if archive else None, job.get("start_cursor"),
         )
     except TimeoutError as exc:
         logging.warning("Flush postponed, a lock is busy: %s", exc)
@@ -941,7 +988,8 @@ def drain(first: dict | None = None) -> bool:
     """Work through the queue, ``first`` ahead of the rest. True when all went well.
 
     Of one session's jobs only the newest runs: its window contains the windows
-    of the older ones, so finishing it covers them and failing it fails them.
+    of the older ones, so finishing it covers them. When it fails, the older
+    ones wait too, but only the job that ran is charged with the attempt.
     """
     tried: set[str] = set()
     all_done = True
@@ -951,15 +999,18 @@ def drain(first: dict | None = None) -> bool:
             return all_done
         session_id = (first or queue[0])["session_id"]
         siblings = [item for item in queue if item["session_id"] == session_id]
-        job = first or max(siblings, key=lambda item: item["new_cursor"])
+        if first and Path(first["context_file"]).name not in {
+            Path(item["context_file"]).name for item in siblings
+        }:
+            # Not queued: started by hand, or finished by another worker.
+            siblings = [first]
         first = None
+        job = max(siblings, key=lambda item: item["new_cursor"] or 0)
 
         outcome = _run_job(job)
-        for item in siblings or [job]:
-            context_file = Path(item["context_file"])
-            tried.add(pending_job_path(context_file).name)
-            if outcome is Outcome.FAILED:
-                _count_failed_attempt(context_file)
+        tried.update(pending_job_path(Path(item["context_file"])).name for item in siblings)
+        if outcome is Outcome.FAILED:
+            _count_failed_attempt(Path(job["context_file"]))
         if outcome is not Outcome.DONE:
             all_done = False
         if outcome is Outcome.LIMIT:

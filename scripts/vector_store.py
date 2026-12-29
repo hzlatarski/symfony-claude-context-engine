@@ -444,8 +444,13 @@ def query_article_collection(
     limit: int,
     conditions: list[dict[str, Any]],
     include_quarantined: bool,
+    quarantine: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Nearest zones in ``collection``, without quarantined ones by default.
+
+    ``quarantine`` is the current list of quarantined slugs. Without it (another
+    project's collection) the flag stored with each vector decides; that one is
+    as old as the vector, because flagging an article does not embed it again.
 
     ``quarantined == False`` matches nearly every row, and Chroma lists all
     matching rows before it searches: 0.5-1.1 s against 15 ms on 3,270 zones.
@@ -458,13 +463,16 @@ def query_article_collection(
     ))
     if include_quarantined:
         return hits
-    allowed = [hit for hit in hits if hit["metadata"].get("quarantined") is False]
+    if quarantine is None:
+        allowed = [hit for hit in hits if hit["metadata"].get("quarantined") is False]
+        exact: dict[str, Any] = {"quarantined": {"$eq": False}}
+    else:
+        allowed = [hit for hit in hits if hit["metadata"].get("slug") not in quarantine]
+        exact = {"slug": {"$nin": sorted(quarantine)}}
     if len(allowed) >= limit or len(hits) < fetch:
         return allowed[:limit]
     return _flatten_results(collection.query(
-        query_texts=[query],
-        n_results=limit,
-        where=_and_or_single([{"quarantined": {"$eq": False}}, *conditions]),
+        query_texts=[query], n_results=limit, where=_and_or_single([exact, *conditions]),
     ))
 
 
@@ -477,6 +485,9 @@ def search_articles(
     include_quarantined: bool = False,
 ) -> list[dict[str, Any]]:
     """Semantic search over curated articles with metadata filters."""
+    from utils import load_contradictions
+
+    quarantine = load_contradictions(config.KNOWLEDGE_DIR / "contradictions.json")
     with _lock:
         try:
             collection = articles_collection(create=False)
@@ -492,6 +503,7 @@ def search_articles(
             limit,
             article_conditions(min_confidence, type_filter, zone_filter),
             include_quarantined,
+            quarantine,
         )
 
 

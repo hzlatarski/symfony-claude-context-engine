@@ -40,6 +40,7 @@ from scripts.parsers import (
     CODE_PREFIX,
     CODE_ROOT,
     PROJECT_ROOT,
+    FileMemo,
     call_graph,
     git_intel,
     messenger_map,
@@ -65,13 +66,23 @@ class ParseCache:
     def __init__(self) -> None:
         self._entries: dict[str, tuple[object, dict]] = {}
 
-    def _get(self, name: str, signature: object, build) -> dict:
+    def _entry(self, name: str, signature: object, build) -> tuple[object, dict]:
+        """The view with the signature it was built for."""
         entry = self._entries.get(name)
         if entry is None or entry[0] != signature:
             log.info("Rebuilding the %s", name)
+            failures = FileMemo.read_failures
             entry = (signature, build())
+            if FileMemo.read_failures != failures:
+                # Serve it, but build again on the next call: the file that was
+                # locked just now does not change, so nothing else would.
+                log.warning("The %s lacks a file that could not be read", name)
+                return (object(), entry[1])
             self._entries[name] = entry
-        return entry[1]
+        return entry
+
+    def _get(self, name: str, signature: object, build) -> dict:
+        return self._entry(name, signature, build)[1]
 
     def get_php_graph(self) -> dict:
         return self._get(
@@ -129,6 +140,9 @@ class ParseCache:
         )
 
     def get_call_graph(self) -> dict:
+        return self._call_graph_entry()[1]
+
+    def _call_graph_entry(self) -> tuple[object, dict]:
         def build() -> dict:
             graph = call_graph.parse(CODE_ROOT)
             # Resolve JS fetch placeholders to PHP controller symbols, so
@@ -136,7 +150,7 @@ class ParseCache:
             call_graph.resolve_fetch_edges(graph, self.get_route_map())
             return graph
 
-        return self._get(
+        return self._entry(
             "call graph",
             (
                 scan_files(CODE_ROOT / "src", ".php"),
@@ -147,9 +161,9 @@ class ParseCache:
 
     def get_unified_graph(self) -> dict:
         """Articles + call graph + co-access pairs, fused by ``unified_graph``."""
-        graph = self.get_call_graph()
+        graph_signature, graph = self._call_graph_entry()
         signature = (
-            self._entries["call graph"][0],
+            graph_signature,
             [
                 scan_files(KNOWLEDGE_DIR / name, ".md", recursive=False)
                 for name in unified_graph.ARTICLE_DIRS

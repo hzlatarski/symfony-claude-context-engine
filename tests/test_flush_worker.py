@@ -156,14 +156,80 @@ def test_turns_flushed_meanwhile_are_not_summarized_again(worker) -> None:
     assert "turn-2." not in worker.summarized[0]
 
 
-def test_an_unreadable_archive_falls_back_to_the_stored_context(worker) -> None:
-    worker.queue("stored context", 3)
+@pytest.mark.parametrize(("start", "summarized"), [
+    (None, ["stored context"]),  # a job of an older version
+    (2, ["stored context"]),  # starts where the cursor is
+    (0, []),  # turns 1-2 are in there and already summarized
+])
+def test_an_unreadable_archive_never_repeats_turns(worker, start, summarized) -> None:
+    worker.queue("stored context", 3, start_cursor=start)
     flush_cursor.save_cursor("s1", 2)
     worker.archive.unlink()
 
     flush.drain()
 
-    assert worker.summarized == ["stored context"]
+    assert worker.summarized == summarized
+    if not summarized:
+        assert worker.attempts() == [1]
+
+
+def test_a_worker_that_dies_after_the_entry_does_not_repeat_it(worker, monkeypatch) -> None:
+    worker.queue("turns 1-3", 3)
+
+    def die(_path):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(utils, "embed_daily_file", die)
+    with pytest.raises(KeyboardInterrupt):
+        flush.drain()
+    assert worker.cursor() == 3
+
+    monkeypatch.setattr(utils, "embed_daily_file", lambda _path: 1)
+    assert flush.drain() is True
+    assert worker.daily_text().count("**Context:** work") == 1
+
+
+def test_a_failed_statistic_does_not_fail_the_job(worker, monkeypatch) -> None:
+    def refuse(_mutator):
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr(flush, "update_flush_state", refuse)
+    worker.queue("turns 1-3", 3)
+
+    assert flush.drain() is True
+    assert worker.cursor() == 3
+
+
+def test_the_hook_job_does_not_hold_back_a_newer_one(worker) -> None:
+    """Two captures of one session; the older one's worker gets the lock first."""
+    older = worker.queue("turns 1-2", 2, created_at=1.0)
+    worker.queue("turns 1-3", 3, created_at=2.0)
+
+    assert flush.main([str(older), "s1", "2", str(worker.archive)]) == 0
+
+    assert worker.summarized == ["turns 1-3"]
+    assert worker.cursor() == 3
+    assert list(worker.dir.glob("*.pending.json*")) == []
+
+
+def test_only_the_job_that_ran_is_charged(worker) -> None:
+    worker.queue("turns 1-2", 2, created_at=1.0)
+    worker.queue("turns 1-3", 3, created_at=2.0)
+    worker.answers = ["FLUSH_ERROR: claude CLI exited 1"]
+
+    assert flush.drain() is False
+    assert worker.summarized == ["turns 1-3"]
+    assert worker.attempts() == [0, 1]
+
+
+@pytest.mark.parametrize(("answer", "entry"), [
+    ("FLUSH_OK", ""),
+    ("FLUSH_OK - nothing but routine edits.", ""),
+    ("FLUSH_OK\n\n**Context:** a real entry", "**Context:** a real entry"),
+    ("**Context:** how FLUSH_OK works", "**Context:** how FLUSH_OK works"),
+])
+def test_an_entry_after_the_ok_word_is_kept(answer, entry) -> None:
+    assert flush._worth_saving(answer) == entry
 
 
 def test_flush_ok_advances_the_cursor_and_writes_nothing(worker) -> None:
@@ -204,28 +270,53 @@ def test_a_second_worker_leaves_the_queue_to_the_first(worker, monkeypatch) -> N
     assert worker.attempts() == [0]
 
 
-def test_jobs_that_gave_up_can_be_requeued(worker) -> None:
+@pytest.mark.parametrize("set_aside", [True, False])
+def test_jobs_that_gave_up_can_be_requeued(worker, set_aside) -> None:
     worker.queue("lost turns", 3, attempts=pending_flush.MAX_FLUSH_ATTEMPTS)
-    assert flush.main(["--drain"]) == 0
-    assert worker.summarized == []
+    if set_aside:
+        assert flush.main(["--drain"]) == 0
+        assert worker.summarized == []
 
     assert flush.main(["--requeue-exhausted"]) == 0
     assert worker.summarized == ["lost turns"]
     assert list(worker.dir.glob("*.pending.json*")) == []
 
 
-def test_covered_jobs_never_delete_a_file_outside_the_queue(tmp_path) -> None:
-    queue = tmp_path / "queue"
-    queue.mkdir()
-    outside = tmp_path / "keep.md"
+def test_a_record_never_leads_to_a_file_outside_the_queue(worker) -> None:
+    """A copied or damaged record may hold any path."""
+    outside = worker.dir / "elsewhere" / "keep.md"
+    outside.parent.mkdir()
     outside.write_text("keep", encoding="utf-8")
-    marker = pending_flush.queue_pending_flush(queue / "keep.md", "s1", 1, tmp_path / "a.jsonl")
-    payload = json.loads(marker.read_text(encoding="utf-8"))
-    payload["context_file"] = str(outside)
-    marker.write_text(json.dumps(payload), encoding="utf-8")
+    for cursor in (2, 3):  # one runs, one is covered by it
+        marker = pending_flush.queue_pending_flush(
+            worker.dir / f"job-{cursor}.md", "s1", cursor, worker.archive, context="turns",
+        )
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        payload["context_file"] = str(outside)
+        marker.write_text(json.dumps(payload), encoding="utf-8")
 
-    assert pending_flush.remove_covered_flushes(queue, "s1", 1) == 1
-    assert outside.exists()
+    assert flush.drain() is True
+    assert worker.summarized == ["turns"]
+    assert outside.read_text(encoding="utf-8") == "keep"
+    assert list(worker.dir.glob("job-*")) == []
+
+
+@pytest.mark.parametrize("damage", [
+    {"session_id": 7}, {"new_cursor": "3"}, {"transcript_archive": None},
+    {"context": ["x"]}, {"created_at": "yesterday"}, b"\xff\xfe\xff",
+])
+def test_a_damaged_record_does_not_stop_the_queue(worker, damage) -> None:
+    broken = pending_flush.pending_job_path(worker.queue("broken", 3, session="s0", created_at=1.0))
+    if isinstance(damage, bytes):
+        broken.write_bytes(damage)
+    else:
+        record = json.loads(broken.read_text(encoding="utf-8")) | damage
+        broken.write_text(json.dumps(record), encoding="utf-8")
+    worker.queue("healthy", 3, session="s2", created_at=2.0)
+
+    assert flush.drain() is True
+    assert worker.summarized == ["healthy"]
+    assert broken.with_name(f"{broken.name}.corrupt").exists()
 
 
 def test_stale_daily_files_are_indexed_again(tmp_path, monkeypatch) -> None:
@@ -278,11 +369,14 @@ def test_a_changed_log_is_not_compiled_after_every_evening_session(
     ("You've hit your weekly limit · resets Monday", "warning: slow start", True),
     ("Prompt is too long", "", False),
     ("", "rate limiter module loaded", False),
+    ("", "warning: " + "x" * 600 + " You've hit your session limit", True),
 ])
 def test_cli_failures_are_reported_from_both_streams(stdout, stderr, limit) -> None:
     from types import SimpleNamespace
 
-    detail = utils.cli_failure_detail(SimpleNamespace(stdout=stdout, stderr=stderr))
+    result = SimpleNamespace(stdout=stdout, stderr=stderr)
+    detail = utils.cli_failure_detail(result)
 
-    assert stdout in detail and stderr in detail
-    assert utils.is_usage_limit(detail) is limit
+    assert stdout in detail and stderr[:400] in detail
+    assert len(detail) <= 500
+    assert utils.hit_usage_limit(result) is limit

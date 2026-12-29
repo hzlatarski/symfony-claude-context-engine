@@ -83,6 +83,10 @@ def test_an_ingest_that_only_extends_the_build_log_counts(kb, monkeypatch) -> No
 @pytest.mark.parametrize(("added", "credited"), [
     ("## [t] ingest | doc.md\n", True),
     ("## [t] ingest | sources/docs/doc.md\n", True),
+    ("## [t] ingest (no-op) | doc.md\n", True),
+    ("## [t] ingest | doc.md (second pass)\n", True),
+    ("## [t] failed to ingest | doc.md\n", False),
+    ("- could not ingest | doc.md\n", False),
     ("## [t] ingest | doc.md.bak\n", False),
     ("## [t] ingest | other-doc.md\n", False),
     ("## [t] compile | doc.md\n", False),
@@ -90,6 +94,41 @@ def test_an_ingest_that_only_extends_the_build_log_counts(kb, monkeypatch) -> No
 ])
 def test_build_log_entry_must_name_this_source_and_step(added, credited) -> None:
     assert kb_writer.build_log_credits("old\n", "old\n" + added, "ingest", "doc.md") is credited
+
+
+def test_a_file_that_could_not_be_read_proves_nothing(kb, monkeypatch) -> None:
+    """Locked before the run, readable after it: that is not the agent's work."""
+    article, log = kb / "concepts" / "old.md", kb / "log.md"
+    log.write_text("## [t] compile | 2026-12-01.md\n", encoding="utf-8")
+    locked = {article, log}
+    read_bytes, read_text = Path.read_bytes, Path.read_text
+
+    def guard(real):
+        def read(path, *args, **kwargs):
+            if path in locked:
+                raise PermissionError("sharing violation")
+            return real(path, *args, **kwargs)
+        return read
+
+    monkeypatch.setattr(Path, "read_bytes", guard(read_bytes))
+    monkeypatch.setattr(Path, "read_text", guard(read_text))
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: locked.clear() or _completed())
+
+    assert asyncio.run(compiler.compile_daily_log(_daily(kb), {})) is False
+
+
+def test_source_files_that_gave_up_are_not_called_up_to_date(kb, monkeypatch, capsys) -> None:
+    group, source = _source(kb)
+    monkeypatch.setattr(ingest, "load_sources_config", lambda: [group])
+    monkeypatch.setattr(ingest, "resolve_source_files", lambda _group: [source])
+    for _ in range(ingest.MAX_INGEST_ATTEMPTS):
+        ingest.record_failure({}, ingest.source_state_key(group, source), utils.file_hash(source))
+
+    with pytest.raises(SystemExit) as stopped:
+        ingest._run(argparse.Namespace(source=None, all=False, verbose=False, dry_run=False))
+
+    assert stopped.value.code == 1
+    assert "up to date" not in capsys.readouterr().out
 
 
 def test_entries_added_during_the_run_are_compiled_next_time(kb, monkeypatch) -> None:

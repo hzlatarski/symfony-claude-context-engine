@@ -18,9 +18,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+from contextlib import nullcontext
 from pathlib import Path
 
 from config import KNOWLEDGE_DIR, MODEL_QUERY, QA_DIR, now_iso
+from kb_writer import knowledge_writer_lock
 from utils import update_state
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -216,9 +218,11 @@ def main():
     print(f"File back: {'yes' if args.file_back else 'no'}")
     print("-" * 60)
 
-    answer = asyncio.run(
-        run_query(args.question, file_back=args.file_back, top_k=args.top_k)
-    )
+    # A filed answer changes index.md and log.md, which compile and ingest edit too.
+    with knowledge_writer_lock() if args.file_back else nullcontext():
+        answer = asyncio.run(
+            run_query(args.question, file_back=args.file_back, top_k=args.top_k)
+        )
     print(answer)
 
     if args.file_back:

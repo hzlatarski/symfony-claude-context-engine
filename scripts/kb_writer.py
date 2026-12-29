@@ -24,7 +24,7 @@ from config import (
     compiler_agent_cwd,
     compiler_agent_permission_args,
 )
-from utils import cli_failure_detail, is_usage_limit
+from utils import cli_failure_detail, hit_usage_limit
 
 AGENT_TIMEOUT_SECONDS = 600
 WRITER_LOCK_FILE = Path(__file__).resolve().parent / "compile.lock"
@@ -36,16 +36,18 @@ class UsageLimitReached(RuntimeError):
 
 @contextmanager
 def knowledge_writer_lock() -> Iterator[None]:
-    """Allow one compile or ingest at a time.
+    """Allow one program at a time to change articles.
 
     Two agents editing ``index.md`` and the same articles overwrite each other,
-    and each would take the other's changes for its own proof of work.
+    and each would take the other's changes for its own proof of work. A script
+    that rewrites articles needs it from its first read on: what an agent adds
+    between that read and the write would be lost.
     """
     lock = FileLock(str(WRITER_LOCK_FILE))
     try:
         lock.acquire(timeout=0)
     except Timeout:
-        print("Another compile or ingest is running; waiting for it to finish...", flush=True)
+        print("Another program is changing the articles; waiting for it to finish...", flush=True)
         lock.acquire()
     try:
         yield
@@ -126,36 +128,38 @@ def run_agent(prompt: str, model: str, knowledge_dir: Path) -> bool:
 
     detail = cli_failure_detail(result)
     print(f"  Error: claude CLI exited {result.returncode} — {detail}", file=sys.stderr)
-    if is_usage_limit(detail):
+    if hit_usage_limit(result):
         raise UsageLimitReached(detail)
     return False
 
 
 # ── Proof of work ─────────────────────────────────────────────────────
 
-def _article_bytes(directories: Iterable[Path]) -> Iterator[tuple[str, bytes]]:
+def _article_bytes(directories: Iterable[Path]) -> Iterator[tuple[str, bytes | None]]:
+    """Path and content of every article; None for one that cannot be read now."""
     for directory in directories:
         for path in directory.rglob("*.md"):
             try:
                 yield str(path), path.read_bytes()
             except OSError:
-                continue
+                yield str(path), None
 
 
-def articles_snapshot(directories: Iterable[Path]) -> dict[str, str]:
-    """Hash of every article, keyed by path.
+def articles_snapshot(directories: Iterable[Path]) -> dict[str, str | None]:
+    """Hash of every article, keyed by path; None for an unreadable one.
 
     Content hashes rather than mtimes: an mtime comparison accepts a bare
     ``touch`` as proof that knowledge was produced, and misses a real same-tick
     rewrite on a coarse-resolution filesystem.
     """
     return {
-        path: hashlib.sha256(data).hexdigest() for path, data in _article_bytes(directories)
+        path: None if data is None else hashlib.sha256(data).hexdigest()
+        for path, data in _article_bytes(directories)
     }
 
 
 def articles_written_for(
-    before: dict[str, str], directories: Iterable[Path], rel_source: str,
+    before: dict[str, str | None], directories: Iterable[Path], rel_source: str,
 ) -> bool:
     """True if an article changed *and* credits ``rel_source``.
 
@@ -164,24 +168,38 @@ def articles_written_for(
     prompt demands on every extracted claim.
 
     Hashes the raw bytes, exactly like the snapshot. Hashing decoded text made
-    every CRLF article look changed, so any failed run passed as a success.
+    every CRLF article look changed, so any failed run passed as a success. An
+    article that was unreadable before the run proves nothing: what it held then
+    is unknown.
     """
     anchor = f"[src:{rel_source}]".encode("utf-8")
-    return any(
-        anchor in data and before.get(path) != hashlib.sha256(data).hexdigest()
-        for path, data in _article_bytes(directories)
-    )
+    for path, data in _article_bytes(directories):
+        if data is None or anchor not in data:
+            continue
+        if path in before and before[path] is None:
+            continue
+        if before.get(path) != hashlib.sha256(data).hexdigest():
+            return True
+    return False
 
 
-def read_build_log(knowledge_dir: Path) -> str:
-    """knowledge/log.md, which every run is told to append to."""
+def read_build_log(knowledge_dir: Path) -> str | None:
+    """knowledge/log.md, which every run is told to append to.
+
+    None when it exists but cannot be read. An empty text instead would make
+    every old entry look new in the comparison after the run.
+    """
     try:
         return (knowledge_dir / "log.md").read_text(encoding="utf-8")
-    except OSError:
+    except FileNotFoundError:
         return ""
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
-def build_log_credits(before: str, after: str, verb: str, source_name: str) -> bool:
+def build_log_credits(
+    before: str | None, after: str | None, verb: str, source_name: str,
+) -> bool:
     """Whether log.md gained a ``<verb> | <source>`` entry during the run.
 
     The second accepted proof: a source that existing articles already cover can
@@ -190,10 +208,15 @@ def build_log_credits(before: str, after: str, verb: str, source_name: str) -> b
 
     Only a strict append counts. In a rewritten or truncated file an entry of an
     earlier run would satisfy the check. The instructed heading is required; a
-    lone ``- Source:`` line also appears in other kinds of entry. A folder
-    prefix is tolerated because both spellings occur.
+    lone ``- Source:`` line also appears in other kinds of entry, and a sentence
+    like "failed to compile | a.md" is no credit. A folder prefix and a remark
+    after the verb, "compile (no-op) | …", are tolerated because both occur.
     """
-    if after == before or not after.startswith(before):
+    if before is None or after is None or after == before or not after.startswith(before):
         return False
-    heading = re.compile(rf"{verb}\s*\|\s*(?:[^\s|]+/)?{re.escape(source_name)}(?=\s|$)")
+    heading = re.compile(
+        rf"^##\s*\[[^\]]*\]\s*{verb}\s*(?:\([^)|\n]*\)\s*)?\|"
+        rf"\s*(?:[^\s|]+/)?{re.escape(source_name)}(?=\s|$)",
+        re.MULTILINE,
+    )
     return heading.search(after[len(before):]) is not None

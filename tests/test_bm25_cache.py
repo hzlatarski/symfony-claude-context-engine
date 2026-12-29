@@ -107,6 +107,23 @@ def test_an_unwritable_cache_does_not_stop_the_search(kb, monkeypatch, tmp_path)
     assert _slugs("messenger") == ["concepts/retry"]
 
 
+def test_an_index_without_a_locked_article_is_not_kept(kb, monkeypatch):
+    _article(kb, "retry", "the messenger retry policy")
+    _article(kb, "other", "the messenger transport")
+    locked = kb / "concepts" / "retry.md"
+    read_text = type(locked).read_text
+
+    def read(path, *args, **kwargs):
+        if path == locked:
+            raise PermissionError("sharing violation")
+        return read_text(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(locked), "read_text", read)
+        assert _slugs("messenger") == ["concepts/other"]
+    assert set(_slugs("messenger")) == {"concepts/other", "concepts/retry"}
+
+
 def test_scores_equal_textbook_okapi():
     """The index precomputes weights; the numbers must stay those of BM25Okapi
     as the ``rank_bm25`` package defined it, which this module replaced."""

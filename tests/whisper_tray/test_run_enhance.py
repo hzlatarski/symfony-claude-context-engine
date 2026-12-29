@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from whisper_tray.main import _run_enhance_task
+from whisper_tray.main import _recording_context, _run_enhance_task
 
 
 @dataclass
@@ -195,3 +195,17 @@ def test_no_pill_does_not_raise_on_success():
         enhance_fn=enhance,
         no_speech_cls=_NoSpeech,
     )
+
+
+def test_the_next_recording_does_not_change_the_target_of_this_one():
+    state = MagicMock(current_mode="rewrite", target_hwnd=11, settings={"language": "en", "auto_paste": True})
+    first = _recording_context(state)
+    cancel_event = state.cancel_event
+
+    state.target_hwnd, state.current_mode, state.cancel_event = 22, "verbatim", threading.Event()
+    state.settings["auto_paste"] = False
+
+    assert first == {
+        "mode": "rewrite", "language": "en", "target_hwnd": 11, "cancel_event": cancel_event,
+        "settings": {"language": "en", "auto_paste": True},
+    }

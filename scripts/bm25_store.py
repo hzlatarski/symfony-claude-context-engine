@@ -212,8 +212,11 @@ def _corpus_signature() -> str:
     return digest.hexdigest()
 
 
-def _iter_article_zones() -> list[dict[str, Any]]:
-    """One corpus record per non-empty (slug, zone) pair.
+def _iter_article_zones() -> tuple[list[dict[str, Any]], bool]:
+    """One corpus record per non-empty (slug, zone) pair, and whether that is all.
+
+    False when an article could not be opened just now: the caller must not keep
+    an index without it, because nothing would trigger a rebuild later.
 
     ``index_text`` is what gets indexed: the zone with the title folded in.
     ``text`` is the excerpt shown to callers, without the title. Indexing
@@ -242,12 +245,18 @@ def _iter_article_zones() -> list[dict[str, Any]]:
         knowledge_dir / "contradictions.json"
     )
     records: list[dict[str, Any]] = []
+    complete = True
 
     for article in articles:
+        # One unreadable article must not take search down.
         try:
             content = article.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue  # one unreadable article must not take search down
+        except OSError as exc:
+            _log.warning("article left out of this search: %s: %s", article.name, exc)
+            complete = False
+            continue
+        except UnicodeDecodeError:
+            continue  # stays unreadable until somebody changes the file
 
         slug = article.relative_to(knowledge_dir).as_posix().removesuffix(".md")
         fm = parse_frontmatter(content)
@@ -280,7 +289,7 @@ def _iter_article_zones() -> list[dict[str, Any]]:
                 "metadata": {**base_metadata, "zone": zone_name},
             })
 
-    return records
+    return records, complete
 
 
 def _cache_file() -> Path:
@@ -335,8 +344,10 @@ def _ensure_index() -> "tuple[TokenIndex | None, list[dict[str, Any]]]":
         if signature != _signature:
             cached = _load_cached(signature)
             if cached is None:
-                records = _iter_article_zones()
+                records, complete = _iter_article_zones()
                 index = TokenIndex([record.pop("index_text") for record in records])
+                if not complete:
+                    return (index if records else None), records
                 _save_cached(signature, index, records)
                 cached = index, records
             index, docs = cached

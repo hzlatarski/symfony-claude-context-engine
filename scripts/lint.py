@@ -166,9 +166,8 @@ def check_missing_backlinks() -> list[dict]:
         for link in extract_wikilinks(content):
             if not _is_wiki_link(link):
                 continue
-            target_path = KNOWLEDGE_DIR / f"{link}.md"
-            if target_path.exists():
-                target_content = _read(target_path)
+            if wiki_article_exists(link):
+                target_content = _read(KNOWLEDGE_DIR / f"{link}.md")
                 if f"[[{source_link}]]" not in target_content:
                     issues.append({
                         "severity": "suggestion",
@@ -589,27 +588,35 @@ Always include the folder prefix in slugs. Bare filenames without a prefix will 
 
     issues = []
     flagged_slugs: set[str] = set()
-    if "NO_ISSUES" not in response:
-        for line in response.strip().split("\n"):
-            line = line.strip()
-            if line.startswith("CONTRADICTION:") or line.startswith("INCONSISTENCY:"):
-                issues.append({
-                    "severity": "warning",
-                    "check": "contradiction",
-                    "file": "(cross-article)",
-                    "detail": line,
-                })
-                # Extract [file1] and [file2] slugs from the line so we can quarantine them
-                bracket_matches = re.findall(r"\[([^\]]+)\]", line)
-                for match in bracket_matches:
-                    slug = match.replace(".md", "").lstrip("/")
-                    if slug.startswith(VALID_SLUG_PREFIXES) and _article_path(slug) is not None:
-                        flagged_slugs.add(slug)
+    unplaced = False  # a finding that names no article we know
+    for line in response.strip().split("\n"):
+        line = line.strip()
+        if line.startswith("CONTRADICTION:") or line.startswith("INCONSISTENCY:"):
+            issues.append({
+                "severity": "warning",
+                "check": "contradiction",
+                "file": "(cross-article)",
+                "detail": line,
+            })
+            # Extract [file1] and [file2] slugs from the line so we can quarantine them
+            named = {
+                slug
+                for match in re.findall(r"\[([^\]]+)\]", line)
+                for slug in (match.replace(".md", "").lstrip("/"),)
+                if slug.startswith(VALID_SLUG_PREFIXES) and _article_path(slug) is not None
+            }
+            flagged_slugs |= named
+            unplaced = unplaced or not named
+    if not issues and response.strip().splitlines()[0].strip(" `*.") != "NO_ISSUES":
+        # A refusal or an answer in another format says nothing about the articles.
+        return [{"severity": "error", "check": "contradiction", "file": "(system)",
+                 "detail": f"LLM check gave no usable verdict: {response.strip()[:200]}"}]
 
     # This run's verdict replaces the flags of every article it could read, so a
     # flag clears by itself once the contradiction is fixed. An article that did
-    # not fit into the prompt keeps its flag.
-    save_contradictions(flagged_slugs | (quarantined - reviewed))
+    # not fit into the prompt keeps its flag, and so do all of them when a
+    # finding cannot be matched to an article: it may be about any one of them.
+    save_contradictions(flagged_slugs | (quarantined if unplaced else quarantined - reviewed))
 
     return issues
 
@@ -729,6 +736,7 @@ def main():
     # the post-fix state — users running ``lint --fix`` want to see
     # only the issues that still need human attention.
     if args.fix:
+        from kb_writer import knowledge_writer_lock
         from lint_fixes import FIX_REGISTRY, apply_fixes
 
         only_checks: set[str] | None = None
@@ -745,7 +753,8 @@ def main():
         elif "fix_only" in vars(args) and args.fix_only is None:
             pass  # --fix without --fix-only: run every fixer
 
-        fixed, attempted = apply_fixes(all_issues, only_checks=only_checks)
+        with knowledge_writer_lock():
+            fixed, attempted = apply_fixes(all_issues, only_checks=only_checks)
         print(f"\nAuto-fix: {fixed}/{attempted} fixable issues resolved")
         if fixed:
             print("  Re-running checks to reflect post-fix state...")

@@ -27,7 +27,7 @@ _PATH_RE = re.compile(
     rf"(?:^|,)\s*path\s*:\s*(?P<named>{_STRING}|\[(?:{_STRING}|[^\]'\"])*\])"
     rf"|^\s*(?P<first>{_STRING}|\[(?:{_STRING}|[^\]'\"])*\])",
 )
-_LOCALE_PATH_RE = re.compile(rf"=>\s*({_STRING})")
+_LOCALE_PATH_RE = re.compile(rf"({_STRING})\s*=>\s*({_STRING})")
 
 # Grab name: 'foo' from the rest of the attribute args
 _NAME_RE = re.compile(r"name\s*:\s*['\"]([^'\"]+)['\"]")
@@ -45,6 +45,7 @@ _NAMESPACE_RE = re.compile(r"^\s*namespace\s+(App\\[\w\\]+)\s*;", re.MULTILINE)
 
 # Matches: public function foo(
 _FUNCTION_RE = re.compile(r"public\s+function\s+(\w+)\s*\(")
+_INVOKE_RE = re.compile(r"public\s+function\s+(__invoke)\s*\(")
 _NEXT_METHOD_RE = re.compile(r"\bfunction\s+\w+\s*\(")
 _CONSTRUCTOR_RE = re.compile(r"function\s+__construct\s*\(")
 
@@ -57,15 +58,28 @@ _CTOR_PARAM_RE = re.compile(
 )
 
 
-def _extract_paths(args: str) -> list[str]:
-    """The path of a route attribute, one per locale; ``[""]`` when it has none."""
+def _extract_paths(args: str) -> dict[str | None, str]:
+    """The paths of a route attribute by locale; one under None when it has no locales."""
     match = _PATH_RE.search(args)
     if match is None:
-        return [""]
+        return {None: ""}
     value = match.group("named") or match.group("first")
     if value.startswith("["):
-        return [path[1:-1] for path in _LOCALE_PATH_RE.findall(value)] or [""]
-    return [value[1:-1]]
+        paths = {locale[1:-1]: path[1:-1] for locale, path in _LOCALE_PATH_RE.findall(value)}
+        return paths or {None: ""}
+    return {None: value[1:-1]}
+
+
+def _join_paths(
+    prefixes: dict[str | None, str], paths: dict[str | None, str],
+) -> list[str]:
+    """Class prefix + action path. With locales on both, only equal ones meet."""
+    return [
+        (prefix.rstrip("/") + "/" + path.lstrip("/")).rstrip("/") or "/"
+        for prefix_locale, prefix in prefixes.items()
+        for locale, path in paths.items()
+        if prefix_locale is None or locale is None or prefix_locale == locale
+    ]
 
 
 def _extract_methods(attr_rest: str) -> list[str]:
@@ -124,29 +138,52 @@ def _parse_controller(source: bytes, rel_path: str) -> list[dict]:
     class_name = _NAME_RE.search(class_args)
 
     routes: list[dict] = []
-    for attribute in _ROUTE_ATTR_RE.finditer(content, class_match.start()):
-        action = _FUNCTION_RE.search(content, attribute.end())
-        if action is None:
-            continue
+
+    def add(
+        action: re.Match[str], paths: list[str], name: str | None, methods: list[str],
+    ) -> None:
         next_method = _NEXT_METHOD_RE.search(content, action.end())
         render = _RENDER_RE.search(
             content, action.end(), next_method.start() if next_method else len(content),
         )
+        for path in paths:
+            routes.append({
+                "path": path,
+                "name": name,
+                "methods": methods,
+                "controller": fqcn,
+                "action": action.group(1),
+                "file": rel_path,
+                "template": render.group(1) if render else None,
+                "services": services,
+            })
+
+    for attribute in _ROUTE_ATTR_RE.finditer(content, class_match.start()):
+        action = _FUNCTION_RE.search(content, attribute.end())
+        if action is None:
+            continue
         args = attribute.group("args")
         name = _NAME_RE.search(args)
-        for prefix in _extract_paths(class_args):
-            for suffix in _extract_paths(args):
-                path = (prefix.rstrip("/") + "/" + suffix.lstrip("/")).rstrip("/") or "/"
-                routes.append({
-                    "path": path,
-                    "name": (class_name.group(1) if class_name else "") + name.group(1) if name else None,
-                    "methods": _extract_methods(args) or _extract_methods(class_args),
-                    "controller": fqcn,
-                    "action": action.group(1),
-                    "file": rel_path,
-                    "template": render.group(1) if render else None,
-                    "services": services,
-                })
+        add(
+            action,
+            _join_paths(_extract_paths(class_args), _extract_paths(args)),
+            (class_name.group(1) if class_name else "") + name.group(1) if name else None,
+            _extract_methods(args) or _extract_methods(class_args),
+        )
+
+    invoke = _INVOKE_RE.search(content, class_match.start())
+    if not routes and invoke is not None:
+        # Without a route on any method, the ones above the class are the
+        # routes of ``__invoke`` and not a prefix.
+        for attribute in _ROUTE_ATTR_RE.finditer(content, 0, class_match.start()):
+            args = attribute.group("args")
+            name = _NAME_RE.search(args)
+            add(
+                invoke,
+                _join_paths({None: ""}, _extract_paths(args)),
+                name.group(1) if name else None,
+                _extract_methods(args),
+            )
     return routes
 
 

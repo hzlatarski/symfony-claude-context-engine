@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import yaml
@@ -247,6 +248,23 @@ def load_articles(knowledge_root: Path) -> list[dict]:
 
 def run(knowledge_root: Path, apply: bool = False, verbose: bool = False) -> int:
     """Scan articles, report (and optionally apply) missing wikilinks."""
+    if not apply:
+        return _scan(knowledge_root, None, verbose)
+    try:
+        from scripts.kb_writer import knowledge_writer_lock
+        from scripts.utils import rewrite_text
+    except ImportError:  # pragma: no cover - CLI entrypoint
+        from kb_writer import knowledge_writer_lock
+        from utils import rewrite_text
+    # From the read on: a compile that adds facts between the read and the write
+    # would lose them, and its source already counts as compiled.
+    with knowledge_writer_lock():
+        return _scan(knowledge_root, rewrite_text, verbose)
+
+
+def _scan(
+    knowledge_root: Path, write: Callable[[Path, str], None] | None, verbose: bool,
+) -> int:
     articles = load_articles(knowledge_root)
     index = build_title_index(articles)
 
@@ -266,12 +284,12 @@ def run(knowledge_root: Path, apply: bool = False, verbose: bool = False) -> int
         for slug in missing:
             print(f"    -> [[{slug}]]")
 
-        if apply:
+        if write is not None:
             new_text = add_related_links(art["body"], missing)
             if new_text != art["body"]:
-                art["path"].write_text(new_text, encoding="utf-8")
+                write(art["path"], new_text)
 
-    mode = "APPLIED" if apply else "DRY-RUN (use --apply to write)"
+    mode = "DRY-RUN (use --apply to write)" if write is None else "APPLIED"
     print(
         f"\n{mode}: {total_links} link(s) across {changed_articles} "
         f"article(s) of {len(articles)} scanned."

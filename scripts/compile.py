@@ -253,11 +253,11 @@ Read the daily log above and compile it into wiki articles following the schema 
     return True
 
 
-def _articles_snapshot() -> dict[str, str]:
+def _articles_snapshot() -> dict[str, str | None]:
     return articles_snapshot((CONCEPTS_DIR, CONNECTIONS_DIR))
 
 
-def _articles_written_for(before: dict[str, str], rel_source: str) -> bool:
+def _articles_written_for(before: dict[str, str | None], rel_source: str) -> bool:
     return articles_written_for(before, (CONCEPTS_DIR, CONNECTIONS_DIR), rel_source)
 
 

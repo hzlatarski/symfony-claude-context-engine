@@ -99,6 +99,21 @@ def _run_enhance_task(
             on_finished()
 
 
+def _recording_context(state: AppState) -> dict:
+    """What belongs to the recording that just ended, read now.
+
+    When the worker gets to it, the user may already be recording for another
+    window, and the text would be pasted there.
+    """
+    return {
+        "mode": state.current_mode,
+        "language": state.settings.get("language", "auto"),
+        "settings": dict(state.settings),
+        "target_hwnd": state.target_hwnd,
+        "cancel_event": state.cancel_event,
+    }
+
+
 def main() -> None:
     # File logging — full tracebacks go to ~/.whisper_tray.log
     _log_path = Path.home() / ".whisper_tray.log"
@@ -227,20 +242,17 @@ def main() -> None:
             on_quit=on_quit,
         )
 
-    def _run_enhance(audio: bytes, cancel_event: threading.Event) -> None:
+    def _submit_enhance(audio: bytes) -> None:
         def on_finished() -> None:
             if not _active_recording[0]:
                 tray.set_recording(False)
 
-        _run_enhance_task(
+        executor.submit(
+            _run_enhance_task,
             audio,
-            mode=state.current_mode,
-            language=state.settings.get("language", "auto"),
+            **_recording_context(state),
             history=history,
-            cancel_event=cancel_event,
             pill_ref=nonlocal_pill,
-            settings=state.settings,
-            target_hwnd=state.target_hwnd,
             on_history_updated=tray.update_menu,
             on_finished=on_finished,
         )
@@ -272,7 +284,7 @@ def main() -> None:
                 tray.set_processing()
                 if nonlocal_pill[0]:
                     nonlocal_pill[0].show_processing()
-                executor.submit(_run_enhance, audio, state.cancel_event)
+                _submit_enhance(audio)
             elif nonlocal_pill[0]:
                 nonlocal_pill[0].hide()
 

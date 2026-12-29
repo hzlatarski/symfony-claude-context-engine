@@ -4,7 +4,8 @@ Fetches ``https://raw.githubusercontent.com/hzlatarski/symfony-claude-context-en
 compares against the local ``VERSION`` file, and prints one of:
 
     JUST_UPGRADED <old> <new>     — marker found from a recent upgrade
-    UPGRADE_AVAILABLE <old> <new> — remote VERSION newer than local
+    UPGRADE_AVAILABLE <old> <new> — remote VERSION newer than local, or an
+                                    upgrade between these two did not finish
     (no output)                   — up to date / snoozed / disabled / cached / offline
 
 Designed to be parsed by the SessionStart hook. Single-line output keeps
@@ -257,6 +258,12 @@ def probe(*, force: bool = False) -> str | None:
     previous = _just_upgraded_from(state / "just-upgraded-from", local_version)
     if previous:
         return f"JUST_UPGRADED {previous} {local_version}"
+
+    # VERSION is already the new one while the dependencies or migrations that
+    # belong to it are still missing, so comparing versions would say nothing.
+    unfinished = _read_text(_ROOT / ".cache" / "upgrading-from")
+    if unfinished:
+        return f"UPGRADE_AVAILABLE {unfinished} {local_version}"
 
     snooze_file = state / "update-snoozed"
     if force:

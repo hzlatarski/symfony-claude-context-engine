@@ -20,6 +20,7 @@ def store(request, tmp_path, monkeypatch):
 
     monkeypatch.setenv("MC_EMBEDDER", request.param)
     monkeypatch.setattr(config, "CHROMA_DB_DIR", tmp_path / "chroma")
+    monkeypatch.setattr(config, "KNOWLEDGE_DIR", tmp_path / "knowledge")
     # Clear ChromaDB's process-global SharedSystemClient registry so
     # the next PersistentClient actually builds a fresh backend at
     # tmp_path/chroma instead of reusing the cached one.
@@ -67,21 +68,25 @@ class TestVectorStoreBasics:
         assert "concepts/b" in slugs
         assert "concepts/a" not in slugs
 
-    def test_quarantine_filter_excludes_by_default(self, store):
-        store.upsert_article(
-            slug="concepts/good", title="Good", zone="observed",
-            text="valid article",
-            metadata={"type": "fact", "confidence": 0.9, "quarantined": False, "updated": "2026-04-12"},
-        )
-        store.upsert_article(
-            slug="concepts/bad", title="Bad", zone="observed",
-            text="contradicted article",
-            metadata={"type": "fact", "confidence": 0.9, "quarantined": True, "updated": "2026-04-12"},
-        )
-        results = store.search_articles("article", limit=10)
-        slugs = [r["slug"] for r in results]
-        assert "concepts/good" in slugs
-        assert "concepts/bad" not in slugs
+    def test_the_current_quarantine_list_decides(self, store):
+        """Flagging an article does not embed it again, so the stored flag is old."""
+        import config
+        import utils
+
+        for name, flag_when_embedded in (("released", True), ("flagged", False)):
+            store.upsert_article(
+                slug=f"concepts/{name}", title=name, zone="observed",
+                text=f"{name} article",
+                metadata={"type": "fact", "confidence": 0.9, "quarantined": flag_when_embedded,
+                          "updated": "2026-04-12"},
+            )
+        utils.save_contradictions({"concepts/flagged"}, config.KNOWLEDGE_DIR / "contradictions.json")
+
+        def slugs(**kwargs):
+            return {hit["slug"] for hit in store.search_articles("article", limit=10, **kwargs)}
+
+        assert slugs() == {"concepts/released"}
+        assert slugs(include_quarantined=True) == {"concepts/released", "concepts/flagged"}
 
     def test_confidence_floor_filter(self, store):
         store.upsert_article(
@@ -691,12 +696,12 @@ class TestQuarantineAfterTheQuery:
         """Nearest first; every id starting with ``q`` is quarantined."""
 
         def __init__(self, ids):
-            self.rows = [(i, {"quarantined": i.startswith("q")}) for i in ids]
+            self.rows = [(i, {"slug": i, "quarantined": i.startswith("q")}) for i in ids]
             self.wheres = []
 
         def query(self, query_texts, n_results, where):
             self.wheres.append(where)
-            filtered = "quarantined" in str(where)
+            filtered = "quarantined" in str(where) or "$nin" in str(where)
             rows = [r for r in self.rows if not (filtered and r[1]["quarantined"])][:n_results]
             return {
                 "ids": [[i for i, _ in rows]],
@@ -708,11 +713,16 @@ class TestQuarantineAfterTheQuery:
     def _search(self, ids, limit, **kwargs):
         import vector_store
 
-        collection = self._Collection(ids)
-        hits = vector_store.query_article_collection(
-            collection, "x", limit, [], kwargs.get("include_quarantined", False),
-        )
-        return [hit["id"] for hit in hits], len(collection.wheres)
+        found = []
+        # By the stored flag, and by a list that says the same.
+        for quarantine in (None, {i for i in ids if i.startswith("q")}):
+            collection = self._Collection(ids)
+            hits = vector_store.query_article_collection(
+                collection, "x", limit, [], kwargs.get("include_quarantined", False), quarantine,
+            )
+            found.append(([hit["id"] for hit in hits], len(collection.wheres)))
+        assert found[0] == found[1]
+        return found[0]
 
     def test_a_few_quarantined_hits_cost_no_second_query(self):
         assert self._search(["q1", "a", "q2", "b", "c", "d"], 3) == (["a", "b", "c"], 1)
