@@ -291,13 +291,7 @@ def _drive_compile_writing(tmp_path, monkeypatch, writer):
     monkeypatch.setattr(compiler, "CONCEPTS_DIR", concepts)
     monkeypatch.setattr(compiler, "CONNECTIONS_DIR", connections)
     monkeypatch.setattr(compiler, "KNOWLEDGE_DIR", tmp_path)
-    monkeypatch.setattr(compiler, "COMPILED_TRUTH_FILE", tmp_path / "truth.md")
     monkeypatch.setattr(compiler, "update_state", lambda _mutator: None)
-    monkeypatch.setattr(
-        compiler,
-        "read_wiki_index",
-        lambda *, compact=False: "compact-index",
-    )
     monkeypatch.setattr(compiler.dedup, "similar_to_text", lambda *_a, **_k: [])
     monkeypatch.setattr(
         compiler.dedup, "format_preflight_block", lambda *_a, **_k: ""
@@ -309,7 +303,7 @@ def _drive_compile_writing(tmp_path, monkeypatch, writer):
             args=["claude"], returncode=0, stdout="done", stderr=""
         )
 
-    monkeypatch.setattr(compiler.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     state: dict = {"ingested_daily": {}}
     result = asyncio.run(compiler.compile_daily_log(log, state))
     return state, result

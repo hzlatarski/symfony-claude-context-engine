@@ -21,11 +21,10 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from pathlib import Path
 
-from config import KNOWLEDGE_DIR, CONCEPTS_DIR, CONNECTIONS_DIR, QA_DIR
+from config import KNOWLEDGE_DIR, CONCEPTS_DIR, CONNECTIONS_DIR
 from utils import (
-    count_inbound_links,
+    atomic_write_text,
     extract_wikilinks,
     list_wiki_articles,
     load_contradictions,
@@ -447,15 +446,15 @@ def build_inbound_link_map() -> dict[str, int]:
     """Build a map of article slug → inbound link count.
 
     Scans all articles once and counts how many other articles link to each.
-    More efficient than calling count_inbound_links() per article.
     """
     link_counts: dict[str, int] = {}
 
     all_articles = list_wiki_articles()
     for article in all_articles:
         content = article.read_text(encoding="utf-8")
+        own_slug = article.relative_to(KNOWLEDGE_DIR).as_posix().removesuffix(".md")
         for link in extract_wikilinks(content):
-            if link.startswith("daily/"):
+            if link.startswith("daily/") or link == own_slug:
                 continue
             link_counts[link] = link_counts.get(link, 0) + 1
 
@@ -654,8 +653,8 @@ def compile_truth(
             lines.append(section)
             lines.append("")
 
-    KNOWLEDGE_DIR.mkdir(parents=True, exist_ok=True)
-    COMPILED_TRUTH_FILE.write_text("\n".join(lines), encoding="utf-8")
+    # Atomic: SessionStart puts this file into every new session.
+    atomic_write_text(COMPILED_TRUTH_FILE, "\n".join(lines))
 
     return included_count, total_count, pinned_count
 

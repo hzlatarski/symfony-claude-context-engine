@@ -26,10 +26,8 @@ CONNECTIONS_DIR = KNOWLEDGE_DIR / "connections"
 QA_DIR = KNOWLEDGE_DIR / "qa"
 REPORTS_DIR = ROOT_DIR / "reports"
 SCRIPTS_DIR = ROOT_DIR / "scripts"
-HOOKS_DIR = ROOT_DIR / "hooks"
 AGENTS_FILE = ROOT_DIR / "AGENTS.md"
 
-INDEX_FILE = KNOWLEDGE_DIR / "index.md"
 LOG_FILE = KNOWLEDGE_DIR / "log.md"
 STATE_FILE = SCRIPTS_DIR / "state.json"
 SOURCES_FILE = ROOT_DIR / "sources.yaml"
@@ -95,11 +93,8 @@ CHROMA_LOCKS_DIR = CHROMA_DB_DIR / ".locks"
 CHROMA_LOCK_TIMEOUT_SECONDS = 60.0  # Wait this long for a busy lock before failing.
 
 # ── Ingest pipeline state ────────────────────────────────────────────
-# Per-file checkpoints make ingest.py crash-safe: on rerun, files whose
-# content hash matches the checkpoint are skipped without re-billing
-# Sonnet. Status / stop coordinate live progress reporting and cooperative
+# Status / stop coordinate live progress reporting and cooperative
 # cancellation from MCP tools.
-INGEST_CHECKPOINT_FILE = KNOWLEDGE_DIR / ".ingest-checkpoint.json"
 INGEST_STATUS_FILE = KNOWLEDGE_DIR / ".ingest-status.json"
 INGEST_STOP_FILE = KNOWLEDGE_DIR / ".ingest-stop"
 
@@ -133,9 +128,6 @@ WIKILINK_RELATIONS = {
     "corroborates",   # A provides evidence supporting B (typically a hypothesis)
     "refutes",        # A provides evidence against B (typically a hypothesis)
 }
-
-# ── Timezone ───────────────────────────────────────────────────────────
-TIMEZONE = "America/Chicago"
 
 # ── Model selection ───────────────────────────────────────────────────
 # Route cheap tasks to cheaper models. Override via env vars if needed.

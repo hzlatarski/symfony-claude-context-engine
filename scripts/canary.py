@@ -19,7 +19,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from config import KNOWLEDGE_DIR, MODEL_CANARY, REPORTS_DIR, now_iso, today_iso
+from config import KNOWLEDGE_DIR, MODEL_CANARY, REPORTS_DIR, today_iso
 
 CANARIES_FILE = KNOWLEDGE_DIR / "canaries.yaml"
 
@@ -122,15 +122,18 @@ async def run_canary(canary: Canary) -> CanaryResult:
         TextBlock,
         query,
     )
-    from utils import read_all_wiki_content
+    from query import build_retrieved_context, select_relevant_articles
 
-    wiki_content = read_all_wiki_content()
+    # The same retrieval as query.py: a canary that reads the whole knowledge
+    # base cannot notice that search no longer finds the right article, and the
+    # whole base stopped fitting into the context window long ago.
+    retrieved = build_retrieved_context(select_relevant_articles(canary.question))
 
-    prompt = f"""You are a knowledge base query engine. Answer the question below using ONLY the knowledge base provided. Be concise (2-4 sentences). Cite articles with [[wikilinks]].
+    prompt = f"""You are a knowledge base query engine. Answer the question below using ONLY the articles provided. Be concise (2-4 sentences). Cite articles with [[wikilinks]].
 
-## Knowledge Base
+## Retrieved Articles
 
-{wiki_content}
+{retrieved or "(nothing found)"}
 
 ## Question
 

@@ -236,18 +236,22 @@ def find_near_duplicates(
 # 2 reads 2,048 tokens, but its similar_to_text floor was calibrated on these
 # same 900-char chunks, so the chunk size stays.
 QUERY_CHUNK_CHARS = 900
-MAX_QUERY_CHUNKS = 12
+MAX_QUERY_CHUNKS = 24
 
 
 def _chunk_for_query(text: str, chunk_chars: int = QUERY_CHUNK_CHARS) -> list[str]:
-    """Split a source into embedding-sized chunks, preferring section breaks."""
+    """Split a source into embedding-sized chunks, preferring section breaks.
+
+    A source with more than ``MAX_QUERY_CHUNKS`` is sampled evenly from start to
+    end. Taking the first ones ignored every session after a day's morning.
+    """
     text = text.strip()
     if len(text) <= chunk_chars:
         return [text] if text else []
 
     chunks: list[str] = []
     remaining = text
-    while remaining and len(chunks) < MAX_QUERY_CHUNKS:
+    while remaining:
         if len(remaining) <= chunk_chars:
             chunks.append(remaining)
             break
@@ -260,7 +264,11 @@ def _chunk_for_query(text: str, chunk_chars: int = QUERY_CHUNK_CHARS) -> list[st
         chunks.append(remaining[:cut].strip())
         remaining = remaining[cut:].strip()
 
-    return [c for c in chunks if c]
+    chunks = [c for c in chunks if c]
+    if len(chunks) <= MAX_QUERY_CHUNKS:
+        return chunks
+    last = len(chunks) - 1
+    return [chunks[i * last // (MAX_QUERY_CHUNKS - 1)] for i in range(MAX_QUERY_CHUNKS)]
 
 
 def similar_to_text(text: str, limit: int = 5, threshold: float | None = None) -> list[dict]:

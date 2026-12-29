@@ -24,8 +24,9 @@ relative path under knowledge/ as the slug — every scenario file lives at
 knowledge/scenarios/**/*.md and therefore has a slug starting with
 "scenarios/".
 
-We pull a wider candidate pool from Chroma (SEARCH_MULTIPLIER * top_k) and
-then post-filter to the scenario slugs, trimming to top_k. If the
+We ask Chroma for entries of type "scenario" (what ingest_scenarios.py
+writes), pull a wider pool (SEARCH_MULTIPLIER * top_k) and then post-filter to
+the scenario slugs, trimming to top_k. If the
 collection has no scenarios yet (the 93-scenario export in Task 3 hasn't
 run), we emit [] and exit 0 — empty is a legitimate state, not an error.
 """
@@ -45,10 +46,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 SCENARIO_SLUG_PREFIX = "scenarios/"
 
-# Pull this many times top_k from Chroma before post-filtering to scenarios.
-# 5x gives enough headroom that even when scenarios are a minority of the
-# articles collection we still get top_k scenario hits back, without being
-# so wide that query latency suffers.
+# Pull this many times top_k from Chroma before de-duplicating by slug.
 SEARCH_MULTIPLIER = 5
 
 # Max chars of article body to include in each hit's snippet. The PHP
@@ -98,6 +96,9 @@ def main() -> int:
         raw = vector_store.search_articles(
             query=args.query,
             limit=pool_size,
+            # Without this, 93 scenarios compete with thousands of articles for
+            # the pool and usually none of them gets in.
+            type_filter="scenario",
         )
     except Exception as e:
         # Real failure (ChromaDB down, fastembed model missing, collection

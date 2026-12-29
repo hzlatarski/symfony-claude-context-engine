@@ -1,8 +1,8 @@
 """
 Lint the knowledge base for structural and semantic health.
 
-Runs 7 checks: broken links, orphan pages, orphan sources, stale articles,
-contradictions (LLM), missing backlinks, and sparse articles.
+Runs the structural checks listed in ``main`` (free) and the contradiction
+check (LLM).
 
 Usage:
     uv run python lint.py                    # all checks
@@ -15,19 +15,20 @@ import argparse
 import asyncio
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 
 from config import KNOWLEDGE_DIR, REPORTS_DIR, now_iso, today_iso
 from utils import (
-    count_inbound_links,
     extract_typed_wikilinks,
     extract_wikilinks,
     file_hash,
     get_article_word_count,
     list_raw_files,
+    known_source_keys,
     list_wiki_articles,
+    load_contradictions,
     load_state,
-    read_all_wiki_content,
     save_contradictions,
     update_state,
     wiki_article_exists,
@@ -51,6 +52,17 @@ VALID_SLUG_PREFIXES = ("concepts/", "connections/", "qa/")
 _WIKI_LINK_PREFIXES = ("concepts/", "connections/", "qa/")
 
 
+@lru_cache(maxsize=None)
+def _text_version(path: Path, _mtime_ns: int, _size: int) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _read(path: Path) -> str:
+    """Article text; ten checks read every article, the disk only once."""
+    stat = path.stat()
+    return _text_version(path, stat.st_mtime_ns, stat.st_size)
+
+
 def _is_wiki_link(link: str) -> bool:
     """True if ``link`` targets a wiki article (vs. an external citation)."""
     return any(link.startswith(p) for p in _WIKI_LINK_PREFIXES)
@@ -67,7 +79,7 @@ def check_broken_links() -> list[dict]:
     """
     issues = []
     for article in list_wiki_articles():
-        content = article.read_text(encoding="utf-8")
+        content = _read(article)
         rel = article.relative_to(KNOWLEDGE_DIR)
         for link in extract_wikilinks(content):
             if not _is_wiki_link(link):
@@ -85,13 +97,16 @@ def check_broken_links() -> list[dict]:
 
 
 def check_orphan_pages() -> list[dict]:
-    """Check for articles with zero inbound links."""
+    """Check for articles that no other article links to."""
     issues = []
+    linked: set[str] = set()
+    for article in list_wiki_articles():
+        own_slug = article.relative_to(KNOWLEDGE_DIR).as_posix().removesuffix(".md")
+        linked.update(link for link in extract_wikilinks(_read(article)) if link != own_slug)
     for article in list_wiki_articles():
         rel = article.relative_to(KNOWLEDGE_DIR)
-        link_target = str(rel).replace(".md", "").replace("\\", "/")
-        inbound = count_inbound_links(link_target)
-        if inbound == 0:
+        link_target = rel.as_posix().removesuffix(".md")
+        if link_target not in linked:
             issues.append({
                 "severity": "warning",
                 "check": "orphan_page",
@@ -143,7 +158,7 @@ def check_missing_backlinks() -> list[dict]:
     """Check for asymmetric links: A links to B but B doesn't link to A."""
     issues = []
     for article in list_wiki_articles():
-        content = article.read_text(encoding="utf-8")
+        content = _read(article)
         rel = article.relative_to(KNOWLEDGE_DIR)
         source_link = str(rel).replace(".md", "").replace("\\", "/")
 
@@ -152,7 +167,7 @@ def check_missing_backlinks() -> list[dict]:
                 continue
             target_path = KNOWLEDGE_DIR / f"{link}.md"
             if target_path.exists():
-                target_content = target_path.read_text(encoding="utf-8")
+                target_content = _read(target_path)
                 if f"[[{source_link}]]" not in target_content:
                     issues.append({
                         "severity": "suggestion",
@@ -192,9 +207,13 @@ def check_source_anchors() -> list[dict]:
     """
     from utils import extract_source_anchors, verify_source_anchor
 
+    source_keys = known_source_keys()
+    is_valid = lru_cache(maxsize=None)(
+        lambda anchor: verify_source_anchor(anchor, source_keys)
+    )
     issues = []
     for article in list_wiki_articles():
-        content = article.read_text(encoding="utf-8")
+        content = _read(article)
         rel = article.relative_to(KNOWLEDGE_DIR)
         anchors = extract_source_anchors(content)
 
@@ -208,7 +227,7 @@ def check_source_anchors() -> list[dict]:
             continue
 
         for anchor in anchors:
-            if not verify_source_anchor(anchor):
+            if not is_valid(anchor):
                 issues.append({
                     "severity": "error",
                     "check": "broken_source_anchor",
@@ -234,7 +253,7 @@ def check_wikilink_relations() -> list[dict]:
 
     issues = []
     for article in list_wiki_articles():
-        content = article.read_text(encoding="utf-8")
+        content = _read(article)
         rel = article.relative_to(KNOWLEDGE_DIR)
         for target, relation in extract_typed_wikilinks(content):
             if relation is None:
@@ -267,7 +286,7 @@ def check_memory_types() -> list[dict]:
 
     issues = []
     for article in list_wiki_articles():
-        content = article.read_text(encoding="utf-8")
+        content = _read(article)
         rel = article.relative_to(KNOWLEDGE_DIR)
         fm = parse_frontmatter(content)
         t = fm.get("type")
@@ -381,11 +400,7 @@ def check_low_priority_articles() -> list[dict]:
     accessed, as candidates for consolidation or archiving.
     """
     from compile_truth import (
-        DEFAULT_BUDGET_CHARS,
-        ScoredArticle,
         build_inbound_link_map,
-        extract_fallback_truth,
-        extract_truth_section,
         parse_frontmatter,
         score_recency,
         score_linkedness,
@@ -401,7 +416,7 @@ def check_low_priority_articles() -> list[dict]:
 
     issues = []
     for article in list_wiki_articles():
-        content = article.read_text(encoding="utf-8")
+        content = _read(article)
         rel = article.relative_to(KNOWLEDGE_DIR)
         slug = str(rel).replace(".md", "").replace("\\", "/")
 
@@ -463,22 +478,56 @@ def check_orphan_source_files() -> list[dict]:
     return issues
 
 
+# Room for the articles under quarantine in the contradiction prompt.
+QUARANTINE_REVIEW_CHARS = 150_000
+
+
+def _quarantined_for_review(quarantined: set[str]) -> tuple[str, set[str]]:
+    """The text of the quarantined articles, and the slugs it covers.
+
+    compiled-truth.md leaves these articles out. Without their text the model
+    cannot flag them again, so every second run would release a contradiction
+    that nobody has resolved.
+    """
+    parts: list[str] = []
+    shown: set[str] = set()
+    room = QUARANTINE_REVIEW_CHARS
+    for slug in sorted(quarantined):
+        path = KNOWLEDGE_DIR / f"{slug}.md"
+        text = _read(path) if path.exists() else ""
+        if len(text) > room:
+            continue
+        shown.add(slug)
+        if text:
+            parts.append(f"## {slug}\n\n{text}")
+            room -= len(text)
+    if not parts:
+        return "", shown
+    return (
+        "\n\n## Articles flagged by an earlier review\n\n"
+        "Report these again only if the conflict is still there.\n\n"
+        + "\n\n---\n\n".join(parts)
+    ), shown
+
+
 async def check_contradictions() -> list[dict]:
     """Use LLM to detect contradictions across articles."""
     from claude_agent_sdk import (
         AssistantMessage,
         ClaudeAgentOptions,
-        ResultMessage,
         TextBlock,
         query,
     )
 
     from compile_truth import COMPILED_TRUTH_FILE
-    
+
     if COMPILED_TRUTH_FILE.exists():
         wiki_content = COMPILED_TRUTH_FILE.read_text(encoding="utf-8")
     else:
         wiki_content = "(No compiled truth found. Please run compile_truth.py first)"
+    quarantined = load_contradictions()
+    flagged_text, reviewed = _quarantined_for_review(quarantined)
+    wiki_content += flagged_text
 
     prompt = f"""Review this knowledge base for contradictions, inconsistencies, or
 conflicting claims across articles.
@@ -524,6 +573,9 @@ Always include the folder prefix in slugs. Bare filenames without a prefix will 
                         response += block.text
     except Exception as e:
         return [{"severity": "error", "check": "contradiction", "file": "(system)", "detail": f"LLM check failed: {e}"}]
+    if not response.strip():
+        # No verdict is not a clean verdict: keep the quarantine as it is.
+        return [{"severity": "error", "check": "contradiction", "file": "(system)", "detail": "LLM check returned no answer"}]
 
     issues = []
     flagged_slugs: set[str] = set()
@@ -544,11 +596,10 @@ Always include the folder prefix in slugs. Bare filenames without a prefix will 
                     if any(slug.startswith(p) for p in VALID_SLUG_PREFIXES):
                         flagged_slugs.add(slug)
 
-    # Replace (not union) the quarantine with this run's findings. The LLM
-    # sees the whole KB every run, so its latest snapshot is authoritative —
-    # flags that disappear because the contradiction was fixed should
-    # auto-clear, not require operator nuke-and-pave via --resolve.
-    save_contradictions(flagged_slugs)
+    # This run's verdict replaces the flags of every article it could read, so a
+    # flag clears by itself once the contradiction is fixed. An article that did
+    # not fit into the prompt keeps its flag.
+    save_contradictions(flagged_slugs | (quarantined - reviewed))
 
     return issues
 

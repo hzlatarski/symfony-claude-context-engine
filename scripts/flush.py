@@ -24,7 +24,6 @@ import logging
 import re
 import subprocess
 import sys
-import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -58,7 +57,12 @@ from pending_flush import (  # noqa: E402
     remove_pending_flush,
     requeue_exhausted_flushes,
 )
-from utils import cli_failure_detail, daily_file_lock_path, is_usage_limit  # noqa: E402
+from utils import (  # noqa: E402
+    atomic_write_text,
+    cli_failure_detail,
+    daily_file_lock_path,
+    is_usage_limit,
+)
 
 # Set up file-based logging so we can verify the background process ran.
 # The parent process sends stdout/stderr to DEVNULL (to avoid the inherited
@@ -81,19 +85,7 @@ def update_flush_state(mutator) -> dict:
     with lock:
         state = load_flush_state()
         mutator(state)
-        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_FILE.with_name(
-            f".{STATE_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-        )
-        try:
-            with tmp.open("w", encoding="utf-8", newline="\n") as handle:
-                json.dump(state, handle)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, STATE_FILE)
-        finally:
-            tmp.unlink(missing_ok=True)
+        atomic_write_text(STATE_FILE, json.dumps(state) + "\n")
         return state
 
 
@@ -417,13 +409,7 @@ def update_wip_file(wip_content: str) -> None:
         "# Work In Progress\n\n"
         f"_Last updated: {today.strftime('%Y-%m-%d %H:%M %Z').strip()}_\n\n"
     )
-    # Atomic: SessionStart reads this file while another session may be flushing.
-    tmp = WIP_FILE.with_name(f".{WIP_FILE.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(header + wip_content + "\n", encoding="utf-8")
-        os.replace(tmp, WIP_FILE)
-    finally:
-        tmp.unlink(missing_ok=True)
+    atomic_write_text(WIP_FILE, header + wip_content + "\n")
 
 
 # What run_flush returns when the subscription allowance is used up. Not a fault

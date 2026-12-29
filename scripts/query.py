@@ -21,13 +21,13 @@ import os
 from pathlib import Path
 
 from config import KNOWLEDGE_DIR, MODEL_QUERY, QA_DIR, now_iso
-from utils import read_wiki_index, update_state
+from utils import update_state
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 # Default retrieval pool. Tuned so the prompt stays small enough for the
-# Sonnet 200k context window with room for the index, system prompt,
-# tool definitions, and the synthesized answer. Eight ~3k-token articles
+# Sonnet 200k context window with room for the system prompt, tool
+# definitions, and the synthesized answer. Eight ~3k-token articles
 # is roughly 24k context tokens for retrieved content — well within
 # budget. Override with --top-k when the question needs more breadth.
 DEFAULT_TOP_K = 8
@@ -55,10 +55,9 @@ def select_relevant_articles(question: str, top_k: int = DEFAULT_TOP_K) -> list[
 def build_retrieved_context(selected: list[dict]) -> str:
     """Read each selected article's full content and concatenate.
 
-    Uses the same ``## <slug>`` separator the legacy ``read_all_wiki_content``
-    used so the LLM-facing format is unchanged. Articles that vanish
-    between selection and read (e.g. a concurrent compile run) are
-    silently skipped — no point failing the whole query on a race.
+    Articles that vanish between selection and read (e.g. a concurrent
+    compile run) are silently skipped — no point failing the whole query
+    on a race.
     """
     parts: list[str] = []
     for result in selected:
@@ -98,7 +97,6 @@ async def run_query(
         )
 
     retrieved = build_retrieved_context(selected)
-    index = read_wiki_index()
     selected_slugs = ", ".join(r["slug"] for r in selected)
 
     tools = ["Read", "Glob", "Grep"]
@@ -132,8 +130,8 @@ using the retrieved articles below.
 
 1. The articles below were pre-selected by hybrid BM25 + vector search
    as the most relevant to the question. Read them carefully.
-2. If you need more context, use the Read tool to fetch additional
-   articles by slug (consult the INDEX section for what's available).
+2. If you need more context, Grep the other articles in
+   `{KNOWLEDGE_DIR.as_posix()}` and use the Read tool on the ones that match.
 3. Synthesize a clear, thorough answer.
 4. Cite your sources using [[wikilinks]] (e.g. [[concepts/supabase-auth]]).
 5. If the retrieved articles don't contain relevant information, say so
@@ -144,10 +142,6 @@ using the retrieved articles below.
 Slugs: {selected_slugs}
 
 {retrieved}
-
-## INDEX (full catalog — for fetching additional articles if needed)
-
-{index}
 
 ## Question
 

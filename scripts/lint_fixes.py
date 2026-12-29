@@ -49,7 +49,6 @@ from config import (
     now_iso,
 )
 from utils import (
-    file_hash,
     list_wiki_articles,
     load_state,
     update_state,

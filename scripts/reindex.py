@@ -22,11 +22,6 @@ interrupted run resumes where it stopped:
 A file hash changes ⇒ its slug is embedded (or re-embedded) and the cache
 is updated. Delete the cache entries manually if you suspect drift between
 the vector store and the cache and want a targeted rebuild without ``--all``.
-
-Chunking the daily logs requires ``scripts/chunk_daily.py`` which lands in
-Task 5 of the steal-list plan. Until that file exists, the ``--daily-only``
-path will raise ImportError — that's intentional, ``reindex_daily`` gates
-the import locally so module-level imports still succeed.
 """
 from __future__ import annotations
 
@@ -66,9 +61,8 @@ def reindex_articles(force: bool = False) -> tuple[int, int]:
     for articles that were successfully embedded before the failure.
 
     Also invalidates the in-process BM25 index when at least one article
-    was re-embedded, so a long-running MCP server picks up fresh articles
-    on its next query without a restart. Cross-process invalidation is
-    handled by the state.json mtime sentinel inside ``bm25_store``.
+    was re-embedded. Other processes notice changed articles on their own,
+    see ``bm25_store._corpus_signature``.
     """
     state = load_state()
     hash_key = article_hashes_state_key()
@@ -119,11 +113,8 @@ def reindex_articles(force: bool = False) -> tuple[int, int]:
         update_state(persist)
 
     if embedded:
-        try:
-            import bm25_store
-            bm25_store.invalidate()
-        except ImportError:
-            pass
+        import bm25_store
+        bm25_store.invalidate()
 
     return embedded, skipped
 
@@ -131,9 +122,7 @@ def reindex_articles(force: bool = False) -> tuple[int, int]:
 def reindex_daily(force: bool = False) -> tuple[int, int]:
     """Chunk + embed changed daily logs via ``embed_daily_file``.
 
-    Returns ``(embedded_files, skipped_files)``. Raises
-    ``ModuleNotFoundError`` (name=``"chunk_daily"``) if Task 5 hasn't
-    landed yet — ``main()`` catches this specifically.
+    Returns ``(embedded_files, skipped_files)``.
     """
     state = load_state()
     vector_hashes = state.setdefault(DAILY_HASHES_STATE_KEY, {})
@@ -200,20 +189,8 @@ def main() -> int:
         print(f"Articles: embedded {embedded}, skipped {skipped}")
 
     if not args.articles_only:
-        try:
-            embedded, skipped = reindex_daily(force=args.all)
-            print(f"Daily chunks: embedded {embedded} files, skipped {skipped}")
-        except ModuleNotFoundError as exc:
-            # Tight check via exc.name — string matching would accept
-            # unrelated import failures inside a working chunk_daily.
-            if getattr(exc, "name", None) == "chunk_daily":
-                print(
-                    "Daily reindex skipped: chunk_daily module not yet available "
-                    "(lands in Task 5 of the steal-list plan).",
-                    file=sys.stderr,
-                )
-            else:
-                raise
+        embedded, skipped = reindex_daily(force=args.all)
+        print(f"Daily chunks: embedded {embedded} files, skipped {skipped}")
 
     s = vector_stats()
     print(f"\nTotal in store: {s['articles']} article zones, {s['daily_chunks']} chunks")

@@ -15,25 +15,31 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
-import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
-from filelock import FileLock
-
-from config import AGENTS_FILE, CLAUDE_BIN, CONCEPTS_DIR, CONNECTIONS_DIR, DAILY_DIR, KNOWLEDGE_DIR, MODEL_COMPILE, NO_WINDOW_CREATIONFLAGS, COMPILER_AGENT_CWD_NOTE, agent_path, compiler_agent_cwd, compiler_agent_permission_args, now_iso
+from config import AGENTS_FILE, CONCEPTS_DIR, CONNECTIONS_DIR, DAILY_DIR, KNOWLEDGE_DIR, MODEL_COMPILE, COMPILER_AGENT_CWD_NOTE, agent_path, now_iso
+from kb_writer import (
+    UsageLimitReached,
+    article_catalog,
+    article_schema,
+    articles_snapshot,
+    articles_written_for,
+    build_log_credits,
+    knowledge_writer_lock,
+    read_build_log,
+    run_agent,
+)
 from utils import (
+    content_hash,
     file_hash,
     list_raw_files,
     list_wiki_articles,
     migrate_state_mutator,
-    read_wiki_index,
     update_state,
 )
-from compile_truth import compile_truth as regenerate_truth, COMPILED_TRUTH_FILE
+from compile_truth import compile_truth as regenerate_truth
 import dedup
 
 
@@ -44,36 +50,63 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 MAX_COMPILE_ATTEMPTS = 3
 
 
+# Older versions of flush.py wrote "nothing worth saving" and error notices into
+# the daily log. They are not knowledge, and a day that holds nothing else is
+# not worth an LLM run.
+_FLUSH_NOTICE_RE = re.compile(
+    r"^### Memory Flush \(\d\d:\d\d\)\n+FLUSH_(?:OK|ERROR)[^\n]*\n*", re.MULTILINE
+)
+_LOG_TEMPLATE_RE = re.compile(r"# Daily Log: .*|## Sessions|## Memory Maintenance")
+
+
+def _strip_flush_notices(log_content: str) -> str:
+    return _FLUSH_NOTICE_RE.sub("", log_content)
+
+
+def _has_entries(log_content: str) -> bool:
+    """Whether a daily log holds more than its empty template."""
+    return any(
+        line.strip() and not _LOG_TEMPLATE_RE.fullmatch(line.strip())
+        for line in log_content.splitlines()
+    )
+
+
 async def compile_daily_log(log_path: Path, state: dict) -> bool:
     """Compile a single daily log into knowledge articles.
 
     Returns whether the external compile completed and produced credited output.
+    Raises ``UsageLimitReached`` when no compile can succeed right now.
     """
-    log_content = log_path.read_text(encoding="utf-8")
-    schema = AGENTS_FILE.read_text(encoding="utf-8")
-    wiki_index = read_wiki_index(compact=True)
+    # The hash of the bytes that are compiled. Sessions keep appending to
+    # today's log during the run; hashing the file afterwards would mark those
+    # new entries as compiled although the agent never saw them.
+    raw = log_path.read_bytes()
+    digest = content_hash(raw)
+    log_content = _strip_flush_notices(raw.decode("utf-8").replace("\r\n", "\n"))
+    if not _has_entries(log_content):
+        print(f"  {log_path.name} holds no session entries; nothing to compile")
+        _record_compiled(log_path.name, digest, state)
+        return True
 
-    # Read compiled truth — dense summary of all current knowledge (zero-cost artifact)
-    compiled_truth = ""
-    if COMPILED_TRUTH_FILE.exists():
-        compiled_truth = COMPILED_TRUTH_FILE.read_text(encoding="utf-8")
+    schema = article_schema(AGENTS_FILE.read_text(encoding="utf-8"))
+    catalog = article_catalog(KNOWLEDGE_DIR)
 
-    # Duplicate prevention. Telling the model to "check the index for
-    # near-duplicates" against a 678-line index does not work — the KB has
+    # Duplicate prevention. Telling the model to "check the list for
+    # near-duplicates" against 678 names does not work — the KB has
     # byte-identical articles under two slugs to prove it. Naming the specific
     # articles this source is semantically closest to gives it something it can
     # actually act on. Zero cost: local embeddings, no LLM, no network.
     preflight = ""
     try:
         preflight = dedup.format_preflight_block(
-            dedup.similar_to_text(log_content, limit=5)
+            dedup.similar_to_text(log_content, limit=8)
         )
     except Exception as exc:  # never let dedup block a compile
         print(f"  Duplicate pre-flight failed (continuing): {exc}", file=sys.stderr)
 
     timestamp = now_iso()
     before = _articles_snapshot()
-    before_log = _read_compile_log()
+    before_log = read_build_log(KNOWLEDGE_DIR)
 
     # Paths as the agent must use them: relative to its cwd (the knowledge dir).
     concepts_rel = agent_path(CONCEPTS_DIR, KNOWLEDGE_DIR, is_dir=True)
@@ -90,13 +123,9 @@ and extract knowledge into structured wiki articles.
 
 {schema}
 
-## Current Wiki Index
+## Existing Articles
 
-{wiki_index}
-
-## Current Knowledge (compiled truth)
-
-{compiled_truth if compiled_truth else "(No compiled truth yet — run compile_truth.py first)"}
+{catalog}
 
 {preflight}
 
@@ -179,11 +208,12 @@ Read the daily log above and compile it into wiki articles following the schema 
    - Articles created: [[concepts/x]], [[concepts/y]]
    - Articles updated: [[concepts/z]] (if any)
    ```
-7. **Use tools to check existing articles** — The wiki index above lists every article
-   with its path and one-line summary. Before creating a new article, check the index
-   for duplicates or near-duplicates. To update an existing article, use the Read tool
-   to fetch it first, then Edit to modify it. Use Grep to search for related concepts
-   when adding [[wikilinks]].
+7. **Use tools to check existing articles** — "Existing Articles" above names every
+   article. Before creating a new article, check that list for duplicates or
+   near-duplicates. To update an existing article, use the Read tool to fetch it
+   first, then Edit to modify it. Use Grep to search for related concepts when
+   adding [[wikilinks]]. `{index_rel}` is long: Grep it for the row you need instead
+   of reading it whole.
 
 ### File paths:
 - Write concept articles to: {concepts_rel}
@@ -200,151 +230,50 @@ Read the daily log above and compile it into wiki articles following the schema 
 - Sources section should cite the daily log with specific claims extracted
 """
 
-    # Strip ANTHROPIC_API_KEY so claude uses subscription auth, not API credits
-    env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
-
-    cmd = [
-        CLAUDE_BIN, "-p",
-        "--model", MODEL_COMPILE,
-        "--no-session-persistence",
-        "--output-format", "text",
-        "--max-turns", "30",
-        # Least privilege: read and write only under knowledge/ (the cwd).
-        *compiler_agent_permission_args(),
-    ]
-
-    def _run() -> subprocess.CompletedProcess:
-        return subprocess.run(
-            cmd,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=600,
-            cwd=compiler_agent_cwd(KNOWLEDGE_DIR),
-            env=env,
-            creationflags=NO_WINDOW_CREATIONFLAGS,
-        )
-
-    try:
-        result = await asyncio.to_thread(_run)
-    except subprocess.TimeoutExpired:
-        print(f"  Error: claude CLI timed out after 600s")
-        _record_compile_failure(log_path)
-        return False
-    except Exception as e:
-        print(f"  Error: {e}")
-        _record_compile_failure(log_path)
-        return False
-
-    if result.returncode != 0:
-        detail = (result.stderr.strip() or result.stdout.strip())[:300]
-        print(
-            f"  Error: claude CLI exited {result.returncode} — {detail}",
-            file=sys.stderr,
-        )
-        _record_compile_failure(log_path)
+    if not run_agent(prompt, MODEL_COMPILE, KNOWLEDGE_DIR):
+        _record_compile_failure(log_path.name, digest)
         return False
 
     rel_source = f"daily/{log_path.name}"
-    if not _knowledge_credited_source(
-        before, before_log, rel_source, log_path.name
+    if not (
+        _articles_written_for(before, rel_source)
+        or build_log_credits(
+            before_log, read_build_log(KNOWLEDGE_DIR), "compile", log_path.name
+        )
     ):
         print(
             f"  Error: claude CLI exited 0 but recorded no knowledge credited "
             f"to {rel_source}",
             file=sys.stderr,
         )
-        _record_compile_failure(log_path)
+        _record_compile_failure(log_path.name, digest)
         return False
 
-    # Update state (cost is 0.0 — subscription billing, not API credits)
-    rel_path = log_path.name
-    entry = {
-        "hash": file_hash(log_path),
-        "compiled_at": now_iso(),
-        "cost_usd": 0.0,
-    }
-    state.setdefault("ingested_daily", {})[rel_path] = entry
-    update_state(
-        lambda current: current.setdefault("ingested_daily", {}).__setitem__(
-            rel_path, entry
-        )
-    )
-    _clear_compile_failure(log_path)
-
+    _record_compiled(log_path.name, digest, state)
     return True
 
 
 def _articles_snapshot() -> dict[str, str]:
-    """Return content hashes for compiler-managed knowledge articles."""
-    snapshot: dict[str, str] = {}
-    for directory in (CONCEPTS_DIR, CONNECTIONS_DIR):
-        if not directory.exists():
-            continue
-        for path in directory.rglob("*.md"):
-            try:
-                snapshot[str(path.resolve())] = hashlib.sha256(
-                    path.read_bytes()
-                ).hexdigest()
-            except OSError:
-                continue
-    return snapshot
+    return articles_snapshot((CONCEPTS_DIR, CONNECTIONS_DIR))
 
 
-def _read_compile_log() -> str:
-    """Return knowledge/log.md, which every compile is told to append to."""
-    try:
-        return (KNOWLEDGE_DIR / "log.md").read_text(encoding="utf-8")
-    except OSError:
-        return ""
+def _articles_written_for(before: dict[str, str], rel_source: str) -> bool:
+    return articles_written_for(before, (CONCEPTS_DIR, CONNECTIONS_DIR), rel_source)
 
 
-def _log_credits_source(before_log: str, rel_source: str, log_name: str) -> bool:
-    """Return whether log.md gained a compile entry for this daily source.
+def _record_compiled(name: str, digest: str, state: dict) -> None:
+    """Record a finished daily log (cost 0.0: subscription, not API credits)."""
+    entry = {"hash": digest, "compiled_at": now_iso(), "cost_usd": 0.0}
+    state.setdefault("ingested_daily", {})[name] = entry
 
-    Only a strict append counts. If the file was rewritten or truncated the
-    result is rejected outright, because scanning the whole file would let a
-    pre-existing entry from an earlier run satisfy the gate. The appended text
-    must also look like the instructed compile entry rather than merely
-    mentioning the filename in passing.
-    """
-    after_log = _read_compile_log()
-    if after_log == before_log or not after_log.startswith(before_log):
-        return False
-    added = after_log[len(before_log):]
-    # Require the instructed compile heading specifically. A lone
-    # ``- Source: daily/x.md`` line can appear in other kinds of entry, so
-    # accepting it would let a partial or unrelated append satisfy the gate.
-    # The ``daily/`` prefix is tolerated because both spellings occur.
-    credit = re.compile(
-        rf"compile\s*\|\s*(?:daily/)?{re.escape(log_name)}"
-    )
-    return credit.search(added) is not None
+    def apply(current: dict) -> None:
+        current.setdefault("ingested_daily", {})[name] = entry
+        current.get("failed_daily", {}).pop(name, None)
+
+    update_state(apply)
 
 
-def _knowledge_credited_source(
-    before: dict[str, str],
-    before_log: str,
-    rel_source: str,
-    log_name: str,
-) -> bool:
-    """Return whether this compile produced credited, observable knowledge.
-
-    A changed article carrying the source anchor is the strong signal. The
-    compile log is accepted as well, because a daily log whose content is
-    already fully covered by existing articles can legitimately produce no
-    article change — and rejecting that forever would recompile the same source
-    on every run, at LLM cost, while the command stayed permanently red. Both
-    forms still require the source to be *named*, so a failed CLI that merely
-    printed an error cannot satisfy either one.
-    """
-    if _articles_written_for(before, rel_source):
-        return True
-    return _log_credits_source(before_log, rel_source, log_name)
-
-
-def _record_compile_failure(log_path: Path) -> None:
+def _record_compile_failure(name: str, digest: str) -> None:
     """Count a failed attempt so a broken source stops retrying forever.
 
     Deliberately separate from ``ingested_daily``: recording a success hash is
@@ -352,9 +281,6 @@ def _record_compile_failure(log_path: Path) -> None:
     The counter is keyed to the file's current hash, so editing the daily log
     is an implicit request to retry. Mirrors ``ingest.record_failure``.
     """
-    name = log_path.name
-    digest = file_hash(log_path)
-
     def apply_failure(current: dict) -> None:
         failures = current.setdefault("failed_daily", {})
         previous = failures.get(name, {})
@@ -370,15 +296,6 @@ def _record_compile_failure(log_path: Path) -> None:
         }
 
     update_state(apply_failure)
-
-
-def _clear_compile_failure(log_path: Path) -> None:
-    name = log_path.name
-
-    def drop(current: dict) -> None:
-        current.get("failed_daily", {}).pop(name, None)
-
-    update_state(drop)
 
 
 def partition_logs(
@@ -410,29 +327,18 @@ def select_logs_to_compile(all_logs: list[Path], state: dict) -> list[Path]:
     return partition_logs(all_logs, state)[0]
 
 
-def _articles_written_for(before: dict[str, str], rel_source: str) -> bool:
-    """Return whether a changed article explicitly credits this daily source."""
-    for directory in (CONCEPTS_DIR, CONNECTIONS_DIR):
-        if not directory.exists():
-            continue
-        for path in directory.rglob("*.md"):
-            try:
-                content = path.read_text(encoding="utf-8")
-                digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            except OSError:
-                continue
-            if before.get(str(path.resolve())) == digest:
-                continue
-            if f"[src:{rel_source}]" in content:
-                return True
-    return False
-
-
 async def compile_logs(logs: list[Path], state: dict) -> list[bool]:
     """Compile logs oldest-first with exactly one knowledge writer."""
     results: list[bool] = []
     for log in sorted(logs, key=lambda path: path.name):
-        results.append(await compile_daily_log(log, state))
+        try:
+            results.append(await compile_daily_log(log, state))
+        except UsageLimitReached:
+            # Not the log's fault, so no failed attempt is recorded, and the
+            # remaining logs would only fail the same way.
+            print(f"  Usage limit reached; stopped at {log.name}.", file=sys.stderr)
+            results.append(False)
+            break
     return results
 
 
@@ -489,8 +395,8 @@ def _main_unlocked(args: argparse.Namespace) -> int:
     results = asyncio.run(compile_logs(to_compile, state))
     failed_count = results.count(False)
     succeeded_count = results.count(True)
-    print(f"  Completed {succeeded_count}/{len(results)} daily logs.")
-    
+    print(f"  Completed {succeeded_count}/{len(to_compile)} daily logs.")
+
     articles = list_wiki_articles()
 
     # Incremental vector re-embed of anything the LLM just touched.
@@ -524,11 +430,8 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Show what would be compiled")
     args = parser.parse_args()
 
-    lock_path = ROOT_DIR / "scripts" / "compile.lock"
-    with FileLock(str(lock_path)):
+    with knowledge_writer_lock():
         return _main_unlocked(args)
-
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

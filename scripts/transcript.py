@@ -23,9 +23,11 @@ DEFAULT_MAX_TURNS: int | None = None
 DEFAULT_MAX_CONTEXT_CHARS: int | None = None
 TRANSCRIPT_CHUNK_CHARS = 6_000
 TRANSCRIPT_CHUNK_OVERLAP = 256
-_EXACT_REFERENCE_RE = re.compile(
-    r"https?://[^\s<>\"']+|[A-Za-z0-9][A-Za-z0-9_.:/?&=%+-]{31,}"
-)
+# A URL gets a chunk of its own, so that it is found whole even when the text
+# around it is split in the middle of it. Every long identifier used to get one
+# too; those were 48% of all transcript chunks, and exact search finds them in
+# the message text anyway.
+_EXACT_REFERENCE_RE = re.compile(r"https?://[^\s<>\"']+")
 
 
 #: Return values of :func:`resolve_transcript`'s status field.
