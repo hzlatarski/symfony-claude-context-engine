@@ -863,6 +863,27 @@ def main():
     return 0
 
 
+def _lower_process_priority() -> None:
+    """Let the user's own programs go first; this worker has no deadline.
+
+    Best effort: a refused priority change must never stop a flush.
+    """
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            below_normal = 0x00004000
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), below_normal):
+                logging.warning("Could not lower the flush process priority")
+        else:
+            os.nice(10)
+    except Exception as exc:
+        logging.warning("Could not lower the flush process priority: %s", exc)
+
+
 def _main_with_attempt_accounting() -> int:
     """Count a failed run against the durable job, so retries stay bounded.
 
@@ -899,4 +920,5 @@ def _count_failed_attempt() -> None:
 
 
 if __name__ == "__main__":
+    _lower_process_priority()
     raise SystemExit(_main_with_attempt_accounting())

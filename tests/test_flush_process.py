@@ -407,3 +407,29 @@ def test_flush_call_loads_no_mcp_servers_and_closes_the_context(monkeypatch) -> 
     assert "--strict-mcp-config" in seen["cmd"]
     assert seen["prompt"].rstrip().endswith("(or\nFLUSH_OK).")
     assert seen["prompt"].index("the session") < seen["prompt"].index("Do NOT continue")
+
+
+def test_flush_worker_runs_below_normal_priority() -> None:
+    """Background indexing must give way to the user's own work."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    scripts = Path(__file__).resolve().parent.parent / "scripts"
+    code = (
+        "import os, sys; sys.path.insert(0, sys.argv[1]); import flush\n"
+        "flush._lower_process_priority()\n"
+        "if sys.platform == 'win32':\n"
+        "    import ctypes\n"
+        "    k = ctypes.windll.kernel32\n"
+        "    k.GetCurrentProcess.restype = ctypes.c_void_p\n"
+        "    k.GetPriorityClass.argtypes = [ctypes.c_void_p]\n"
+        "    print(k.GetPriorityClass(k.GetCurrentProcess()) in (0x4000, 0x40))\n"
+        "else:\n"
+        "    print(os.nice(0) >= 10)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(scripts)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.stdout.strip() == "True", result.stderr

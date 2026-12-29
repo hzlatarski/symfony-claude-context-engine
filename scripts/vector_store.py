@@ -346,6 +346,21 @@ def _update_prepared_metadata(
         )
 
 
+def _chunk_ids_for_source(source_file: str) -> set[str]:
+    result = _daily_collection().get(
+        where={"source_file": {"$eq": source_file}},
+        include=[],
+    )
+    return set(result.get("ids") or [])
+
+
+def _delete_chunk_ids(chunk_ids: set[str]) -> None:
+    collection = _daily_collection()
+    ordered = sorted(chunk_ids)
+    for start in range(0, len(ordered), CHROMA_UPSERT_BATCH_SIZE):
+        collection.delete(ids=ordered[start : start + CHROMA_UPSERT_BATCH_SIZE])
+
+
 def replace_chunks_for_source(
     source_file: str,
     chunks: list[dict[str, Any]],
@@ -355,21 +370,32 @@ def replace_chunks_for_source(
     New immutable chunk versions are fully staged under a temporary source
     before stale chunks are removed. Promotion only updates metadata, so even a
     crash after deletion leaves the complete staged replacement searchable.
+
+    Only chunks that are not stored yet are embedded. The versioned ID is a hash
+    of the text and metadata, so a stored ID means a finished, identical chunk.
+    Embedding everything again made each flush of a long session cost minutes of
+    full CPU: on 2026-12-29 one unchanged session of 11,381 chunks was embedded
+    again on every SessionEnd.
     """
     prepared = _version_prepared_chunks(_prepare_chunks(chunks))
+    wanted = {chunk_id for chunk_id, _text, _metadata in prepared}
     pending_source = f"{source_file}::pending-replacement"
-    staged = [
-        (chunk_id, text, {**metadata, "source_file": pending_source})
-        for chunk_id, text, metadata in prepared
-    ]
     with chroma_client.write_session(CHROMA_COLLECTION_DAILY):
-        collection = _daily_collection()
+        live = _chunk_ids_for_source(source_file)
+        # Left behind by an interrupted replacement; already embedded.
+        pending = _chunk_ids_for_source(pending_source)
+        staged = [
+            (chunk_id, text, {**metadata, "source_file": pending_source})
+            for chunk_id, text, metadata in prepared
+            if chunk_id not in live and chunk_id not in pending
+        ]
         if staged:
             _upsert_prepared_chunks(staged)
-        collection.delete(where={"source_file": {"$eq": source_file}})
-        if prepared:
-            _update_prepared_metadata(prepared)
-        collection.delete(where={"source_file": {"$eq": pending_source}})
+        _delete_chunk_ids(live - wanted)
+        promoted = [item for item in prepared if item[0] not in live]
+        if promoted:
+            _update_prepared_metadata(promoted)
+        _delete_chunk_ids(pending - wanted)
 
 
 def delete_article(slug: str) -> None:
