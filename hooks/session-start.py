@@ -136,11 +136,11 @@ def get_codebase_summary() -> str | None:
         if str(scripts_dir.parent) not in _sys.path:
             _sys.path.insert(0, str(scripts_dir.parent))
 
-        from scripts.parsers import php_graph, stimulus_map, git_intel
-        php = php_graph.summary(ROOT.parent.parent)
-        stim = stimulus_map.summary(ROOT.parent.parent)
-        git = git_intel.summary(ROOT.parent.parent)
-        twig_count = sum(1 for _ in (ROOT.parent.parent / "templates").rglob("*.twig"))
+        from scripts.parsers import CODE_ROOT, PROJECT_ROOT, git_intel, php_graph, scan_files, stimulus_map
+        php = php_graph.summary(CODE_ROOT)
+        stim = stimulus_map.summary(CODE_ROOT)
+        git = git_intel.summary(PROJECT_ROOT)
+        twig_count = len(scan_files(CODE_ROOT / "templates", ".twig"))
 
         return (
             f"- PHP: {php}\n"

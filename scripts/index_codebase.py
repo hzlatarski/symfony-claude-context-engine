@@ -24,7 +24,6 @@ Only re-chunks files whose hash changed (unless --all).
 from __future__ import annotations
 
 import argparse
-import hashlib
 import re
 import sys
 from pathlib import Path
@@ -35,13 +34,18 @@ for _p in (str(_ROOT), str(_HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import chroma_client  # noqa: E402
 import config  # noqa: E402
 from parsers import code_root  # noqa: E402
 from codebase_store import delete_chunks_for_file, replace_chunks_for_file  # noqa: E402
-from utils import load_state, update_state  # noqa: E402
+from utils import content_hash, load_state, update_state  # noqa: E402
 
 CHUNK_SIZE = 150
 CHUNK_OVERLAP = 30
+
+# Files per write session. Opening one reloads the store from disk, so one per
+# file is slow; one for all files would keep every other writer waiting.
+FILES_PER_SESSION = 20
 
 # SOURCE_PATTERNS drives both the codebase walk and the per-chunk
 # "description" metadata. Descriptions are LLM-facing — they answer
@@ -117,13 +121,19 @@ _PHP_SYMBOL_RE = re.compile(
 )
 
 
-def _is_excluded(path: Path) -> bool:
-    """Return True if any path component is in the exclusion set."""
-    return bool(set(path.parts) & _EXCLUDE_DIRS)
+def _is_excluded(rel: str) -> bool:
+    """True if a folder of ``rel``, a path inside the project, is excluded.
+
+    The project itself may well live in ``/var/www`` or a ``public`` folder.
+    """
+    return not _EXCLUDE_DIRS.isdisjoint(rel.split("/")[:-1])
 
 
-def _file_hash(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+def _rel(path: Path) -> str:
+    try:
+        return path.relative_to(config.PROJECT_ROOT).as_posix()
+    except ValueError:
+        return path.name
 
 
 def _extract_symbols(text: str, file_type: str) -> str:
@@ -177,18 +187,13 @@ def index_file(path: Path) -> int:
 
     Returns number of chunks written. Returns 0 for empty files.
     """
-    try:
-        rel = str(path.relative_to(config.PROJECT_ROOT)).replace("\\", "/")
-    except ValueError:
-        rel = path.name
+    return _index_source(path, path.read_bytes())
 
+
+def _index_source(path: Path, source: bytes) -> int:
+    rel = _rel(path)
     file_type = path.suffix.lstrip(".")
-
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return 0
-
+    text = source.decode("utf-8", errors="replace").replace("\r\n", "\n")
     symbols = _extract_symbols(text, file_type)
 
     description = _description_for_file_type(file_type)
@@ -253,9 +258,25 @@ def list_source_files() -> list[tuple[str, Path]]:
     for file_type, patterns, _desc in _all_source_groups():
         for pattern in patterns:
             for match in code_root(config.PROJECT_ROOT).glob(pattern):
-                if match.is_file() and not _is_excluded(match):
+                if match.is_file() and not _is_excluded(_rel(match)):
                     results.append((file_type, match))
     return results
+
+
+def is_source_file(path: Path) -> bool:
+    """True if ``list_source_files`` returns ``path`` when it exists."""
+    try:
+        rel = path.relative_to(code_root(config.PROJECT_ROOT)).as_posix()
+    except ValueError:
+        return False
+    if _is_excluded(rel):
+        return False
+    for _file_type, patterns, _desc in _all_source_groups():
+        for pattern in patterns:
+            folder, _, extension = pattern.partition("/**/*")
+            if rel.startswith(f"{folder}/") and rel.endswith(extension):
+                return True
+    return False
 
 
 def list_source_groups() -> list[dict]:
@@ -292,7 +313,7 @@ def reindex_all(force: bool = False, progress_callback=None) -> tuple[int, int]:
     try/finally so a mid-run error doesn't lose already-indexed hashes.
 
     If ``progress_callback`` is supplied, it is invoked once per file
-    *scanned* (whether indexed or skipped) as ``cb(scanned, total, rel)``.
+    (whether indexed or skipped) as ``cb(files done, total, rel)``.
     The default per-file print is suppressed in that case so a caller
     rendering its own progress bar isn't fighting the script for stdout.
     """
@@ -300,36 +321,53 @@ def reindex_all(force: bool = False, progress_callback=None) -> tuple[int, int]:
     hashes: dict[str, str] = state.setdefault("codebase_hashes", {})
 
     files = list_source_files()
-    current_paths = {
-        str(path.relative_to(config.PROJECT_ROOT)).replace("\\", "/")
-        for _file_type, path in files
-    }
+    current_paths = {_rel(path) for _file_type, path in files}
     removed = set(hashes) - current_paths
-    for rel in sorted(removed):
-        delete_chunks_for_file(rel)
-        hashes.pop(rel, None)
+    if removed:
+        with chroma_client.write_session(config.CHROMA_COLLECTION_CODEBASE):
+            for rel in sorted(removed):
+                delete_chunks_for_file(rel)
 
     total = len(files)
-    indexed = 0
     skipped = 0
     hash_updates: dict[str, str] = {}
+    changed: list[tuple[Path, bytes, str]] = []
+
+    def report(rel: str) -> None:
+        if progress_callback:
+            progress_callback(skipped + len(hash_updates), total, rel)
+
+    def index_changed() -> None:
+        if not changed:
+            return
+        with chroma_client.write_session(config.CHROMA_COLLECTION_CODEBASE):
+            for path, source, digest in changed:
+                rel = _rel(path)
+                n = _index_source(path, source)
+                hash_updates[rel] = digest
+                report(rel)
+                if not progress_callback:
+                    print(f"  [{len(hash_updates)}] {n} chunks  {rel}")
+        changed.clear()
+
     try:
-        for scanned, (_ftype, path) in enumerate(files, 1):
-            rel = str(path.relative_to(config.PROJECT_ROOT)).replace("\\", "/")
-            h = _file_hash(path)
-            if not force and hashes.get(rel) == h:
+        for _ftype, path in files:
+            rel = _rel(path)
+            try:
+                source = path.read_bytes()
+            except OSError as e:
+                # Deleted or locked since the scan. The next run looks again.
+                print(f"  skip (cannot read): {rel}: {e}", file=sys.stderr)
+                source = None
+            h = content_hash(source) if source is not None else None
+            if source is None or (not force and hashes.get(rel) == h):
                 skipped += 1
-                if progress_callback:
-                    progress_callback(scanned, total, rel)
+                report(rel)
                 continue
-            n = index_file(path)
-            hashes[rel] = h
-            hash_updates[rel] = h
-            indexed += 1
-            if progress_callback:
-                progress_callback(scanned, total, rel)
-            else:
-                print(f"  [{indexed}] {n} chunks  {rel}")
+            changed.append((path, source, h))
+            if len(changed) >= FILES_PER_SESSION:
+                index_changed()
+        index_changed()
     finally:
         def persist(current: dict) -> None:
             current_hashes = current.setdefault("codebase_hashes", {})
@@ -339,22 +377,19 @@ def reindex_all(force: bool = False, progress_callback=None) -> tuple[int, int]:
 
         update_state(persist)
 
-    return indexed, skipped
+    return len(hash_updates), skipped
 
 
 def reindex_single(path_str: str) -> int:
     """Re-index one file unconditionally. Updates hash cache.
 
-    Returns chunk count. Returns 0 for unsupported extensions or missing files.
-    Used by the Claude Code PostToolUse hook after Write/Edit.
+    Returns chunk count. Returns 0 for unsupported extensions, and for missing
+    files, whose chunks are removed. Used by ``watch.py``.
     """
     path = Path(path_str).resolve()
     if not path.exists():
-        try:
-            rel = str(path.relative_to(config.PROJECT_ROOT)).replace("\\", "/")
-        except ValueError:
-            rel = ""
-        if rel and path.suffix.lower() in _supported_extensions():
+        if path.is_relative_to(config.PROJECT_ROOT) and path.suffix.lower() in _supported_extensions():
+            rel = _rel(path)
             delete_chunks_for_file(rel)
 
             def remove_hash(current: dict) -> None:
@@ -367,12 +402,10 @@ def reindex_single(path_str: str) -> int:
     if path.suffix.lower() not in _supported_extensions():
         return 0
 
-    n = index_file(path)
-    try:
-        rel = str(path.relative_to(config.PROJECT_ROOT)).replace("\\", "/")
-    except ValueError:
-        rel = path.name
-    digest = _file_hash(path)
+    source = path.read_bytes()
+    n = _index_source(path, source)
+    rel = _rel(path)
+    digest = content_hash(source)
 
     def persist_hash(current: dict) -> None:
         current.setdefault("codebase_hashes", {})[rel] = digest
@@ -391,7 +424,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--file", metavar="PATH",
-        help="Index a single file (used by the PostToolUse auto-sync hook)",
+        help="Index a single file",
     )
     parser.add_argument(
         "--progress", action="store_true",

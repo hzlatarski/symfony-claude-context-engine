@@ -29,6 +29,7 @@ from utils import (
     list_wiki_articles,
     load_contradictions,
     load_state,
+    resolve_article_path,
     save_contradictions,
     update_state,
     wiki_article_exists,
@@ -482,6 +483,14 @@ def check_orphan_source_files() -> list[dict]:
 QUARANTINE_REVIEW_CHARS = 150_000
 
 
+def _article_path(slug: str) -> Path | None:
+    """Path of ``slug`` inside the wiki, or None when it is not an article slug."""
+    try:
+        return resolve_article_path(slug, KNOWLEDGE_DIR)
+    except ValueError:
+        return None
+
+
 def _quarantined_for_review(quarantined: set[str]) -> tuple[str, set[str]]:
     """The text of the quarantined articles, and the slugs it covers.
 
@@ -493,8 +502,9 @@ def _quarantined_for_review(quarantined: set[str]) -> tuple[str, set[str]]:
     shown: set[str] = set()
     room = QUARANTINE_REVIEW_CHARS
     for slug in sorted(quarantined):
-        path = KNOWLEDGE_DIR / f"{slug}.md"
-        text = _read(path) if path.exists() else ""
+        path = _article_path(slug)
+        # Deleted articles and malformed slugs count as covered: their flag goes.
+        text = _read(path) if path is not None and path.exists() else ""
         if len(text) > room:
             continue
         shown.add(slug)
@@ -593,7 +603,7 @@ Always include the folder prefix in slugs. Bare filenames without a prefix will 
                 bracket_matches = re.findall(r"\[([^\]]+)\]", line)
                 for match in bracket_matches:
                     slug = match.replace(".md", "").lstrip("/")
-                    if any(slug.startswith(p) for p in VALID_SLUG_PREFIXES):
+                    if slug.startswith(VALID_SLUG_PREFIXES) and _article_path(slug) is not None:
                         flagged_slugs.add(slug)
 
     # This run's verdict replaces the flags of every article it could read, so a

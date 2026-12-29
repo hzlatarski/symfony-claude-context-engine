@@ -19,7 +19,7 @@ Stale locks from crashed processes are automatically reclaimed by the
 ``filelock`` library on the next acquisition attempt (it checks PID
 liveness on Unix; on Windows the OS releases the file handle when the
 crashed process terminates). Acquisition waits up to
-``CHROMA_LOCK_TIMEOUT_SECONDS`` (default 60s) before raising.
+``CHROMA_LOCK_TIMEOUT_SECONDS`` before raising.
 """
 from __future__ import annotations
 
@@ -29,6 +29,11 @@ from pathlib import Path
 from filelock import FileLock, Timeout
 
 from config import CHROMA_LOCK_TIMEOUT_SECONDS, CHROMA_LOCKS_DIR
+
+
+# One lock object per file: FileLock counts nested use per object, so a second
+# object for the same file would wait for the first until the timeout.
+_locks: dict[str, FileLock] = {}
 
 
 def _lock_path(collection: str) -> Path:
@@ -44,9 +49,11 @@ def chroma_write_lock(collection: str, timeout: float | None = None):
     ``filelock.Timeout`` if another process holds the lock past the
     timeout window — surface that to the caller so the operation can
     be retried at a higher level instead of silently corrupting state.
+    A thread that holds the lock can take it again.
     """
     wait = CHROMA_LOCK_TIMEOUT_SECONDS if timeout is None else timeout
-    lock = FileLock(str(_lock_path(collection)))
+    path = str(_lock_path(collection))
+    lock = _locks.setdefault(path, FileLock(path))
     try:
         with lock.acquire(timeout=wait):
             yield

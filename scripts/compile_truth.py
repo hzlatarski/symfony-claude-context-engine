@@ -660,28 +660,31 @@ def compile_truth(
 
 
 def _load_clusters_for_truth(limit: int = 5) -> list[dict]:
-    """Load up to ``limit`` largest communities for compiled-truth.
+    """Load the ``limit`` largest communities that contain articles.
 
-    Pure-function wrapper around the same cache used by the MCP tools.
-    Returns a slim shape so the section renderer stays trivial.
+    Uses the same cache as the MCP tools. The sample names articles only: this
+    section is about the knowledge base, not about the code around it.
     """
     import communities as _comm
+    import config
     import unified_graph as _ug
     from parsers import PROJECT_ROOT
 
-    min_size = 2
     graph = _ug.build_for_project(PROJECT_ROOT, KNOWLEDGE_DIR)
-    cache_path = KNOWLEDGE_DIR / f"communities.min{min_size}.json"
-    clusters = _comm.load_or_compute(graph, cache_path=cache_path, min_size=min_size)
-    return [
-        {
-            "label": c["label"],
-            "size": c["size"],
-            "hub_node": c["hub_node"],
-            "sample": [graph["nodes"].get(m, {}).get("label", m) for m in c["members"][:5]],
-        }
-        for c in clusters[:limit]
-    ]
+    clusters = _comm.load_or_compute(graph, cache_path=config.CACHE_DIR / "communities.json")
+    out: list[dict] = []
+    for c in clusters:
+        articles = [m for m in c["members"] if m.startswith("article:")]
+        if articles:
+            out.append({
+                "label": c["label"],
+                "size": c["size"],
+                "hub_node": c["hub_node"],
+                "sample": [graph["nodes"].get(m, {}).get("label", m) for m in articles[:5]],
+            })
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _render_clusters_section(limit: int = 5) -> str | None:

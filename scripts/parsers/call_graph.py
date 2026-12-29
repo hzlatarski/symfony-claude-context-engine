@@ -17,12 +17,12 @@ graph; the tools traverse it.
 """
 from __future__ import annotations
 
-import json
 import re
-import subprocess
-from datetime import datetime, timezone
+from collections import deque
 from pathlib import Path
 from typing import Any
+
+from . import FileMemo, scan_files
 
 
 _PARSER: Any = None
@@ -65,11 +65,34 @@ def _get_js_parser() -> Any:
     return _JS_PARSER
 
 
-def _walk(node):
-    """Yield every descendant node, depth-first."""
-    yield node
-    for child in node.children:
-        yield from _walk(child)
+def _find_all(root, types: frozenset[str], *, nested: bool = True) -> list:
+    """Every node of one of ``types`` below ``root`` (included), in source order.
+
+    ``nested=False`` does not look inside a node that matched.
+    """
+    found: list = []
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if node.type in types:
+            found.append(node)
+            if not nested:
+                continue
+        children = node.named_children
+        children.reverse()
+        pending.extend(children)
+    return found
+
+
+_CLASS = frozenset({"class_declaration"})
+_COMMENT = frozenset({"comment"})
+_ASSIGNMENT = frozenset({"assignment_expression"})
+_MEMBER_CALL = frozenset({"member_call_expression", "nullsafe_member_call_expression"})
+_MEMBER_ACCESS = frozenset({"member_access_expression", "nullsafe_member_access_expression"})
+# The only nodes of a method body that say anything about calls or local types.
+_BODY_NODES = _ASSIGNMENT | _MEMBER_CALL | {"scoped_call_expression"}
+_JS_METHOD = frozenset({"method_definition"})
+_JS_CALL = frozenset({"call_expression"})
 
 
 def _text(node, source: bytes) -> str:
@@ -145,6 +168,25 @@ def _resolve_type_name(short_name: str, imports: dict[str, str], current_namespa
     return short_name
 
 
+def _declared_class(node, source: bytes, imports: dict[str, str], namespace: str) -> str:
+    """FQCN a property or parameter is typed with, or ''.
+
+    ``Foo``, ``?Foo`` and ``Foo|null`` name one class. A union of several
+    classes does not say which one the call reaches.
+    """
+    named: list = []
+    for child in node.children:
+        if child.type == "named_type":
+            named = [child]
+            break
+        if child.type in ("optional_type", "union_type"):
+            named = _find_children(child, "named_type")
+            break
+    if len(named) != 1:
+        return ""
+    return _resolve_type_name(_text(named[0], source), imports, namespace)
+
+
 def _method_visibility(method_node, source: bytes) -> str:
     """Find the public/protected/private modifier on a method declaration."""
     for child in method_node.children:
@@ -172,10 +214,9 @@ def _extract_property_types_from_class(
     for member in decl_list.children:
         if member.type != "property_declaration":
             continue
-        type_node = _find_child(member, "named_type")
-        if type_node is None:
+        type_name = _declared_class(member, source, imports, namespace)
+        if not type_name:
             continue
-        type_name = _resolve_type_name(_text(type_node, source).lstrip("?"), imports, namespace)
         for elem in _find_children(member, "property_element"):
             var_name = _find_child(elem, "variable_name")
             if var_name is None:
@@ -198,10 +239,9 @@ def _extract_property_types_from_class(
     classic_param_types: dict[str, str] = {}
     if formal is not None:
         for param in formal.children:
-            type_node = _find_child(param, "named_type")
-            if type_node is None:
+            type_name = _declared_class(param, source, imports, namespace)
+            if not type_name:
                 continue
-            type_name = _resolve_type_name(_text(type_node, source).lstrip("?"), imports, namespace)
             var_name_node = _find_child(param, "variable_name")
             if var_name_node is None:
                 continue
@@ -213,14 +253,12 @@ def _extract_property_types_from_class(
 
     body = _find_child(ctor, "compound_statement")
     if body is not None and classic_param_types:
-        for node in _walk(body):
-            if node.type != "assignment_expression":
-                continue
+        for node in _find_all(body, _ASSIGNMENT):
             left = node.children[0] if node.children else None
             right = node.children[-1] if len(node.children) >= 3 else None
             if left is None or right is None:
                 continue
-            if left.type != "member_access_expression":
+            if left.type not in _MEMBER_ACCESS:
                 continue
             obj = _find_child(left, "variable_name")
             if obj is None or _text(_find_child(obj, "name") or obj, source) != "this":
@@ -260,7 +298,7 @@ def _extract_member_call_chain(call_node, source: bytes) -> tuple[str, list[str]
     receiver = call_node.children[0]
     chain: list[str] = []
     cur = receiver
-    while cur is not None and cur.type == "member_access_expression":
+    while cur is not None and cur.type in _MEMBER_ACCESS:
         prop_name_node = None
         for child in cur.children:
             if child.type == "name":
@@ -321,23 +359,19 @@ def _entity_fqcn_from_get_repository_args(call_node, source: bytes, imports: dic
 def _entity_fqcn_to_repo_fqcn(entity_fqcn: str) -> str:
     """Apply the Symfony convention: ``App\\Entity\\X`` -> ``App\\Repository\\XRepository``.
 
-    For non-App or non-Entity namespaces, fall back to derivation by basename:
-    take the short class name and prepend ``App\\Repository\\``. This is wrong
+    Entities outside ``App\\Entity`` go by their short name too. This is wrong
     for some libraries but right for the project's own entities — which is
     where the repository pattern actually applies.
     """
     if not entity_fqcn:
         return ""
     short = entity_fqcn.rsplit("\\", 1)[-1]
-    repo_short = f"{short}Repository"
-    if entity_fqcn.startswith("App\\Entity\\"):
-        return f"App\\Repository\\{repo_short}"
-    return f"App\\Repository\\{repo_short}"
+    return f"App\\Repository\\{short}Repository"
 
 
 def _is_get_repository_call(node, source: bytes) -> bool:
-    """True iff ``node`` is a ``->getRepository(...)`` member_call_expression."""
-    if node.type != "member_call_expression":
+    """True iff ``node`` is a ``->getRepository(...)`` call."""
+    if node.type not in _MEMBER_CALL:
         return False
     method_name = None
     for child in node.children:
@@ -373,6 +407,7 @@ def _first_string_arg(call_node, source: bytes) -> str:
 
 def _build_local_types(
     method_node,
+    body_nodes: list,
     source: bytes,
     imports: dict[str, str],
     namespace: str,
@@ -384,43 +419,40 @@ def _build_local_types(
         for param in formal.children:
             if param.type != "simple_parameter":
                 continue
-            type_node = _find_child(param, "named_type")
-            if type_node is None:
+            type_name = _declared_class(param, source, imports, namespace)
+            if not type_name:
                 continue
-            type_name = _resolve_type_name(_text(type_node, source).lstrip("?"), imports, namespace)
             var_name = _find_child(param, "variable_name")
             if var_name is None:
                 continue
             name = _text(_find_child(var_name, "name") or var_name, source)
             locals_[name] = (type_name, 0.7)
 
-    body = _find_child(method_node, "compound_statement")
-    if body is not None:
-        for node in _walk(body):
-            if node.type != "assignment_expression":
+    for node in body_nodes:
+        if node.type != "assignment_expression":
+            continue
+        children = node.children
+        if len(children) < 3:
+            continue
+        left, right = children[0], children[-1]
+        if left.type != "variable_name":
+            continue
+        var_name = _text(_find_child(left, "name") or left, source)
+        if right.type == "object_creation_expression":
+            type_node = None
+            for child in right.children:
+                if child.type in ("name", "qualified_name"):
+                    type_node = child
+                    break
+            if type_node is None:
                 continue
-            children = node.children
-            if len(children) < 3:
-                continue
-            left, _, right = children[0], children[1], children[-1]
-            if left.type != "variable_name":
-                continue
-            var_name = _text(_find_child(left, "name") or left, source)
-            if right.type == "object_creation_expression":
-                type_node = None
-                for child in right.children:
-                    if child.type in ("name", "qualified_name"):
-                        type_node = child
-                        break
-                if type_node is None:
-                    continue
-                type_text = _text(type_node, source)
-                locals_[var_name] = (_resolve_type_name(type_text, imports, namespace), 0.7)
-                continue
-            if _is_get_repository_call(right, source):
-                entity = _entity_fqcn_from_get_repository_args(right, source, imports, namespace)
-                if entity:
-                    locals_[var_name] = (_entity_fqcn_to_repo_fqcn(entity), 1.0)
+            type_text = _text(type_node, source)
+            locals_[var_name] = (_resolve_type_name(type_text, imports, namespace), 0.7)
+            continue
+        if _is_get_repository_call(right, source):
+            entity = _entity_fqcn_from_get_repository_args(right, source, imports, namespace)
+            if entity:
+                locals_[var_name] = (_entity_fqcn_to_repo_fqcn(entity), 1.0)
     return locals_
 
 
@@ -441,10 +473,11 @@ def _walk_method_for_calls(
     if body is None:
         return edges
 
-    local_types = _build_local_types(method_node, source, imports, namespace)
+    body_nodes = _find_all(body, _BODY_NODES)
+    local_types = _build_local_types(method_node, body_nodes, source, imports, namespace)
 
-    for node in _walk(body):
-        if node.type == "member_call_expression":
+    for node in body_nodes:
+        if node.type in _MEMBER_CALL:
             # Chained Doctrine: $whatever->getRepository(X::class)->method()
             receiver = node.children[0] if node.children else None
             method_name_node = None
@@ -591,6 +624,8 @@ _RATIONALE_TAGS = (
 # unambiguous PHPDoc annotation, so it matches case-insensitively and
 # ANYWHERE in a line (summary-first docblocks put it on line 3+, not line 1).
 _BARE_TAG_RE = re.compile(r"\b(" + "|".join(_RATIONALE_TAGS) + r")\b")
+# Is there any tag in this file at all? Most files have none.
+_ANY_TAG_RE = re.compile(rf"\b(?:{'|'.join(_RATIONALE_TAGS)})\b|@(?i:deprecated)\b".encode())
 _DEPRECATED_RE = re.compile(r"@deprecated\b", re.IGNORECASE)
 _LINE_MARKER_RE = re.compile(r"^\s*(?:/\*+|\*+/|//+|#+|\*+)|\s*\*/\s*$")
 _RATIONALE_TEXT_MAX = 240
@@ -612,9 +647,9 @@ def _extract_rationale_comments(root, source: bytes) -> list[dict]:
     on any line, not just the first.
     """
     out: list[dict] = []
-    for node in _walk(root):
-        if node.type != "comment":
-            continue
+    if not _ANY_TAG_RE.search(source):
+        return out
+    for node in _find_all(root, _COMMENT):
         c_start = node.start_point[0] + 1
         c_end = node.end_point[0] + 1
         for offset, raw_line in enumerate(_text(node, source).splitlines()):
@@ -722,18 +757,13 @@ def _assign_rationale(
     return by_symbol, by_class
 
 
-def _parse_file(
-    path: Path,
+def parse_php(
+    source: bytes,
     rel_path: str,
 ) -> tuple[dict[str, dict], list[dict], dict[str, dict]]:
     """Parse a single PHP file, returning (symbols, edges, classes)."""
     parser = _get_parser()
     if parser is None:
-        return {}, [], {}
-
-    try:
-        source = path.read_bytes()
-    except OSError:
         return {}, [], {}
 
     tree = parser.parse(source)
@@ -747,9 +777,7 @@ def _parse_file(
     class_spans: list[tuple[str, int, int]] = []
     sym_spans: list[tuple[str, int, int]] = []
 
-    for node in _walk(root):
-        if node.type != "class_declaration":
-            continue
+    for node in _find_all(root, _CLASS, nested=False):
         name_node = _find_child(node, "name")
         if name_node is None:
             continue
@@ -867,9 +895,7 @@ def _walk_js_method_for_fetch(
     body = _find_child(method_node, "statement_block")
     if body is None:
         return edges
-    for node in _walk(body):
-        if node.type != "call_expression":
-            continue
+    for node in _find_all(body, _JS_CALL):
         if not node.children:
             continue
         callee = node.children[0]
@@ -907,7 +933,7 @@ def _walk_js_method_for_fetch(
     return edges
 
 
-def _parse_js_file(path: Path, rel_path: str) -> tuple[dict[str, dict], list[dict]]:
+def _parse_js(source: bytes, rel_path: str) -> tuple[dict[str, dict], list[dict]]:
     """Parse a Stimulus controller file into ``(symbols, edges)``.
 
     Symbols use the form ``js:<stimulus-name>::<method>``. Edges target
@@ -917,17 +943,11 @@ def _parse_js_file(path: Path, rel_path: str) -> tuple[dict[str, dict], list[dic
     parser = _get_js_parser()
     if parser is None:
         return {}, []
-    try:
-        source = path.read_bytes()
-    except OSError:
-        return {}, []
     tree = parser.parse(source)
     stim_name = _stimulus_name_from_path(rel_path)
     symbols: dict[str, dict] = {}
     edges: list[dict] = []
-    for node in _walk(tree.root_node):
-        if node.type != "method_definition":
-            continue
+    for node in _find_all(tree.root_node, _JS_METHOD):
         name_node = _find_child(node, "property_identifier")
         if name_node is None:
             continue
@@ -946,35 +966,33 @@ def _parse_js_file(path: Path, rel_path: str) -> tuple[dict[str, dict], list[dic
 def resolve_fetch_edges(graph: dict, routes: dict) -> None:
     """Rewrite ``fetch:METHOD /url`` placeholders in-place to PHP controller symbols.
 
-    Matches ``METHOD`` against ``route['methods']`` and matches the URL
-    against ``route['path']`` after normalizing both sides — the JS side
-    already uses ``*`` for substitutions; the route side uses ``{name}``
-    placeholders that we collapse to ``*`` for comparison.
+    Matches ``METHOD`` against ``route['methods']`` (none declared = any) and
+    the URL, without its query string, against ``route['path']`` after
+    normalizing both sides — the JS side already uses ``*`` for substitutions;
+    the route side uses ``{name}`` placeholders that we collapse to ``*`` for
+    comparison.
 
     Edges that don't match any route are left as-is so users see the
     attempted target instead of a silent drop.
     """
-    # Pre-normalize the route paths once.
-    normalized: list[tuple[str, str, dict]] = []
+    by_url: dict[str, list[dict]] = {}
     placeholder_re = re.compile(r"\{[^}]+\}")
-    for path, route in routes.get("routes", {}).items():
-        norm = placeholder_re.sub("*", path)
-        normalized.append((norm, path, route))
+    for route in routes["routes"]:
+        by_url.setdefault(placeholder_re.sub("*", route["path"]), []).append(route)
 
     for edge in graph["edges"]:
         target = edge.get("to", "")
         if not target.startswith("fetch:"):
             continue
-        rest = target[len("fetch:"):]
-        space = rest.find(" ")
-        if space == -1:
-            continue
-        method = rest[:space]
-        url = rest[space + 1:]
-        for norm_path, _orig, route in normalized:
-            if method in route["methods"] and norm_path == url:
+        method, _, url = target[len("fetch:"):].partition(" ")
+        for route in by_url.get(url.partition("?")[0], []):
+            if not route["methods"] or method in route["methods"]:
                 edge["to"] = f"{route['controller']}::{route['action']}"
                 break
+
+
+_php_memo: FileMemo[tuple[dict[str, dict], list[dict], dict[str, dict]]] = FileMemo()
+_js_memo: FileMemo[tuple[dict[str, dict], list[dict]]] = FileMemo()
 
 
 def parse(project_root: Path) -> dict:
@@ -990,29 +1008,30 @@ def parse(project_root: Path) -> dict:
     symbols plus ``fetch:METHOD /url`` placeholder edges. Call ``resolve_fetch_edges``
     afterwards to map those placeholders to PHP controller symbols using a route map.
     """
-    src_dir = project_root / "src"
-    php_files = sorted(src_dir.rglob("*.php")) if src_dir.is_dir() else []
-
     symbols: dict[str, dict] = {}
     edges: list[dict] = []
     classes: dict[str, dict] = {}
 
-    for path in php_files:
-        rel_path = str(path.relative_to(project_root)).replace("\\", "/")
-        file_symbols, file_edges, file_classes = _parse_file(path, rel_path)
+    # Edges are copied: resolving targets below rewrites them, and the memo
+    # must keep what the file says.
+    src_dir = project_root / "src"
+    php_files = scan_files(src_dir, ".php")
+    for _rel, (file_symbols, file_edges, file_classes) in _php_memo.read(
+        src_dir, php_files, lambda source, rel: parse_php(source, f"src/{rel}"),
+    ):
         symbols.update(file_symbols)
-        edges.extend(file_edges)
+        edges.extend(dict(edge) for edge in file_edges)
         classes.update(file_classes)
 
     _resolve_inherited_targets(edges, symbols, classes)
 
     js_dir = project_root / "assets" / "controllers"
-    js_files = sorted(js_dir.rglob("*_controller.js")) if js_dir.is_dir() else []
-    for path in js_files:
-        rel_path = str(path.relative_to(project_root)).replace("\\", "/")
-        js_symbols, js_edges = _parse_js_file(path, rel_path)
+    js_files = scan_files(js_dir, "_controller.js")
+    for _rel, (js_symbols, js_edges) in _js_memo.read(
+        js_dir, js_files, lambda source, rel: _parse_js(source, f"assets/controllers/{rel}"),
+    ):
         symbols.update(js_symbols)
-        edges.extend(js_edges)
+        edges.extend(dict(edge) for edge in js_edges)
 
     by_confidence: dict[str, int] = {}
     for edge in edges:
@@ -1033,61 +1052,6 @@ def parse(project_root: Path) -> dict:
             "by_confidence": by_confidence,
         },
     }
-
-
-def _max_mtime(php_files: list[Path]) -> float:
-    """Largest mtime across the file list, or 0.0 if empty."""
-    return max((p.stat().st_mtime for p in php_files), default=0.0)
-
-
-def _git_head(project_root: Path) -> str:
-    """Return current git HEAD SHA, or '' if not a git repo / git unavailable."""
-    try:
-        return subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(project_root),
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-        ).decode("ascii").strip()
-    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
-        return ""
-
-
-def load_or_parse(project_root: Path, cache_file: Path | None = None) -> dict:
-    """Return cached call graph if mtime + HEAD match, else rebuild and cache.
-
-    Cache key = (max mtime across src/**/*.php, git HEAD). Either changing
-    invalidates. ``cache_file`` defaults to ``knowledge/call-graph.json``.
-    """
-    if cache_file is None:
-        cache_file = project_root / "knowledge" / "call-graph.json"
-
-    src_dir = project_root / "src"
-    php_files = sorted(src_dir.rglob("*.php")) if src_dir.is_dir() else []
-    max_mtime = _max_mtime(php_files)
-    head = _git_head(project_root)
-
-    if cache_file.exists():
-        try:
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            cache_key = cached.get("cache_key", {})
-            if (
-                cache_key.get("max_mtime") == max_mtime
-                and cache_key.get("head") == head
-            ):
-                return cached
-        except (json.JSONDecodeError, OSError):
-            pass
-
-    result = parse(project_root)
-    result["cache_key"] = {
-        "max_mtime": max_mtime,
-        "head": head,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-    }
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    return result
 
 
 _DIFF_FILE_RE = re.compile(
@@ -1162,10 +1126,19 @@ def find_changed_symbols(
     return out
 
 
+def callers_index(graph: dict) -> dict[str, list[str]]:
+    """``{callee: [callers]}``, for several ``reverse_callers`` calls."""
+    index: dict[str, list[str]] = {}
+    for edge in graph["edges"]:
+        index.setdefault(edge["to"], []).append(edge["from"])
+    return index
+
+
 def reverse_callers(
     graph: dict,
     target: str,
     max_depth: int = 6,
+    index: dict[str, list[str]] | None = None,
 ) -> list[dict]:
     """BFS the reverse-edge graph starting at ``target``.
 
@@ -1174,14 +1147,10 @@ def reverse_callers(
     appears at most once with its minimum depth — useful for routing risk
     scores by proximity to the change.
     """
-    from collections import deque
-
     if target not in graph["symbols"]:
         return []
-
-    edges_by_to: dict[str, list[str]] = {}
-    for edge in graph["edges"]:
-        edges_by_to.setdefault(edge["to"], []).append(edge["from"])
+    if index is None:
+        index = callers_index(graph)
 
     visited: dict[str, int] = {}
     queue: deque[tuple[str, int]] = deque([(target, 0)])
@@ -1189,7 +1158,7 @@ def reverse_callers(
         sym, depth = queue.popleft()
         if depth >= max_depth:
             continue
-        for caller in edges_by_to.get(sym, []):
+        for caller in index.get(sym, []):
             if caller in visited:
                 continue
             visited[caller] = depth + 1
@@ -1207,12 +1176,26 @@ def trace(graph: dict, from_id: str, max_depth: int = 6) -> dict:
 
     Cycles are truncated: the second visit to a symbol on the current path
     is recorded as a leaf with ``truncated="cycle"`` instead of recursing.
+    A symbol reached along several paths is expanded once, where it is
+    closest to the root; elsewhere it is a leaf with ``truncated="repeat"``.
     Symbols not present in ``graph["symbols"]`` are emitted with
     ``missing=True`` (useful for vendor or unresolved targets).
     """
     edges_by_from: dict[str, list[dict]] = {}
     for edge in graph["edges"]:
         edges_by_from.setdefault(edge["from"], []).append(edge)
+
+    nearest = {from_id: 0}
+    queue = deque([from_id])
+    while queue:
+        symbol = queue.popleft()
+        if nearest[symbol] >= max_depth:
+            continue
+        for edge in edges_by_from.get(symbol, []):
+            if edge["kind"] != "render" and edge["to"] not in nearest:
+                nearest[edge["to"]] = nearest[symbol] + 1
+                queue.append(edge["to"])
+    expanded: set[str] = set()
 
     def visit(symbol: str, depth: int, path: set[str]) -> dict:
         node: dict = {"symbol": symbol, "children": []}
@@ -1221,6 +1204,10 @@ def trace(graph: dict, from_id: str, max_depth: int = 6) -> dict:
         if depth >= max_depth:
             return node
         outgoing = edges_by_from.get(symbol, [])
+        if outgoing and (symbol in expanded or depth > nearest[symbol]):
+            node["truncated"] = "repeat"
+            return node
+        expanded.add(symbol)
         new_path = path | {symbol}
         for edge in outgoing:
             child_symbol = edge["to"]
@@ -1239,8 +1226,9 @@ def trace(graph: dict, from_id: str, max_depth: int = 6) -> dict:
             else:
                 deeper = visit(child_symbol, depth + 1, new_path)
                 child["children"] = deeper["children"]
-                if deeper.get("missing"):
-                    child["missing"] = True
+                for flag in ("missing", "truncated"):
+                    if flag in deeper:
+                        child[flag] = deeper[flag]
             node["children"].append(child)
         return node
 

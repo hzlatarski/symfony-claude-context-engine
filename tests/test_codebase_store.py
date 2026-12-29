@@ -93,7 +93,7 @@ class TestCodebaseStore:
         )
         collection = _Fresh(store)
 
-        def fail_during_stage(prepared):
+        def fail_during_stage(prepared, _vectors):
             chunk_id, text, metadata = prepared[0]
             collection.upsert(
                 ids=[chunk_id], documents=[text], metadatas=[metadata],
@@ -152,7 +152,7 @@ class TestCodebaseStore:
         )
         assert rows["documents"] == ["class FooNewImplementation {}"]
 
-    def test_identical_replacement_keeps_the_promoted_generation(self, store):
+    def test_identical_replacement_does_not_touch_the_store(self, store, monkeypatch):
         rel = "src/Idempotent.php"
         chunks = [{
             "chunk_id": f"{rel}::0",
@@ -163,8 +163,9 @@ class TestCodebaseStore:
                 "end_line": 1,
             },
         }]
-
         store.replace_chunks_for_file(rel, chunks)
+        monkeypatch.setattr(store, "_upsert_prepared_chunks", lambda *a: pytest.fail("written again"))
+
         store.replace_chunks_for_file(rel, chunks)
 
         rows = store._codebase_collection().get(
@@ -173,93 +174,39 @@ class TestCodebaseStore:
         )
         assert rows["documents"] == ["class Idempotent {}"]
 
-    def test_failed_identical_replacement_restores_existing_generation(
-        self, store, monkeypatch,
-    ):
-        rel = "src/Retry.php"
-        chunks = [{
-            "chunk_id": f"{rel}::0",
-            "text": "class Retry {}",
-            "metadata": {
-                "file_type": "php",
-                "start_line": 1,
-                "end_line": 1,
-            },
-        }]
-        store.replace_chunks_for_file(rel, chunks)
-        collection = _Fresh(store)
+    def test_moved_chunk_keeps_its_vector(self, store, monkeypatch):
+        rel = "src/Moved.php"
 
-        def fail_after_overwriting_metadata(prepared):
-            chunk_id, text, metadata = prepared[0]
-            collection.upsert(
-                ids=[chunk_id],
-                documents=[text],
-                metadatas=[metadata],
-            )
-            raise RuntimeError("stage interrupted")
+        def chunk(number: int, text: str, line: int) -> dict:
+            return {
+                "chunk_id": f"{rel}::{number}",
+                "text": text,
+                "metadata": {"file_type": "php", "start_line": line, "end_line": line},
+            }
 
+        store.replace_chunks_for_file(rel, [chunk(0, "function one() {}", 1), chunk(1, "function two() {}", 2)])
+        embedded: list[str] = []
+        embed = store.embedder.SharedMiniLM.__call__
         monkeypatch.setattr(
-            store, "_upsert_prepared_chunks", fail_after_overwriting_metadata,
+            store.embedder.SharedMiniLM, "__call__",
+            lambda self, input: embedded.extend(input) or embed(self, input),
         )
 
-        with pytest.raises(RuntimeError, match="stage interrupted"):
-            store.replace_chunks_for_file(rel, chunks)
+        store.replace_chunks_for_file(rel, [
+            chunk(0, "function one() {}", 1), chunk(1, "function new() {}", 2), chunk(2, "function two() {}", 3),
+        ])
 
-        rows = collection.get(
-            where={"rel_path": {"$eq": rel}},
-            include=["documents"],
-        )
-        assert rows["documents"] == ["class Retry {}"]
+        assert embedded == ["function new() {}"]
+        rows = store._codebase_collection().get(where={"rel_path": {"$eq": rel}}, include=["documents", "metadatas"])
+        lines = {doc: meta["start_line"] for doc, meta in zip(rows["documents"], rows["metadatas"])}
+        assert lines == {"function one() {}": 1, "function new() {}": 2, "function two() {}": 3}
 
-    def test_cleanup_failure_never_deletes_the_only_existing_generation(
-        self, store, monkeypatch,
-    ):
-        rel = "src/CleanupRetry.php"
-        chunks = [{
-            "chunk_id": f"{rel}::0",
-            "text": "class CleanupRetry {}",
-            "metadata": {
-                "file_type": "php",
-                "start_line": 1,
-                "end_line": 1,
-            },
-        }]
-        store.replace_chunks_for_file(rel, chunks)
-        collection = _Fresh(store)
-        existing = collection.get(
-            where={"rel_path": {"$eq": rel}},
-            include=[],
-        )
-        existing_id = existing["ids"][0]
+    def test_store_can_be_written_inside_an_open_session(self, store, monkeypatch):
+        """A second lock object for the same file would wait for the first forever."""
+        import chroma_client
+        import chroma_lock
 
-        def fail_after_overwriting_metadata(prepared):
-            chunk_id, text, metadata = prepared[0]
-            collection.upsert(
-                ids=[chunk_id],
-                documents=[text],
-                metadatas=[metadata],
-            )
-            raise RuntimeError("stage interrupted")
-
-        class CleanupFailingCollection:
-            def get(self, *args, **kwargs):
-                return collection.get(*args, **kwargs)
-
-            def delete(self, *args, **kwargs):
-                return collection.delete(*args, **kwargs)
-
-            def update(self, *args, **kwargs):
-                raise RuntimeError("metadata restore failed")
-
-        monkeypatch.setattr(
-            store, "_upsert_prepared_chunks", fail_after_overwriting_metadata,
-        )
-        monkeypatch.setattr(
-            store, "_codebase_collection", CleanupFailingCollection,
-        )
-
-        with pytest.raises(RuntimeError, match="metadata restore failed"):
-            store.replace_chunks_for_file(rel, chunks)
-
-        retained = collection.get(ids=[existing_id], include=["documents"])
-        assert retained["documents"] == ["class CleanupRetry {}"]
+        monkeypatch.setattr(chroma_lock, "CHROMA_LOCK_TIMEOUT_SECONDS", 0.2)
+        with chroma_client.write_session(store.CHROMA_COLLECTION_CODEBASE):
+            store.upsert_chunk("a::0", "a.php", "class A {}", {"file_type": "php"})
+        assert store.stats()["codebase_chunks"] == 1

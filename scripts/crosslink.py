@@ -80,6 +80,11 @@ def existing_links(body: str) -> set[str]:
     return {m.group(1).strip() for m in _WIKILINK_RE.finditer(body)}
 
 
+def blank(match: re.Match) -> str:
+    """Spaces for a matched region. Newlines stay, so every offset stays valid."""
+    return "\n".join(" " * len(line) for line in match.group(0).split("\n"))
+
+
 def mask_non_prose(body: str) -> str:
     """Blank out regions where a title match must NOT count.
 
@@ -87,15 +92,11 @@ def mask_non_prose(body: str) -> str:
     frontmatter, fenced code blocks, inline code, existing wikilinks, and
     markdown links. Returns text safe for whole-word title matching.
     """
-    def _blank(match: re.Match) -> str:
-        # Preserve newlines so line structure (and thus length) is stable.
-        return "\n".join(" " * len(line) for line in match.group(0).split("\n"))
-
-    masked = _FRONTMATTER_RE.sub(_blank, body)
-    masked = _FENCED_CODE_RE.sub(_blank, masked)
-    masked = _WIKILINK_RE.sub(_blank, masked)
-    masked = _MD_LINK_RE.sub(_blank, masked)
-    masked = _INLINE_CODE_RE.sub(_blank, masked)
+    masked = _FRONTMATTER_RE.sub(blank, body)
+    masked = _FENCED_CODE_RE.sub(blank, masked)
+    masked = _WIKILINK_RE.sub(blank, masked)
+    masked = _MD_LINK_RE.sub(blank, masked)
+    masked = _INLINE_CODE_RE.sub(blank, masked)
     return masked
 
 

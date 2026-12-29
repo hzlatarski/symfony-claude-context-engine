@@ -249,53 +249,95 @@ class TestRenderEdges:
         assert edge["kind"] == "render"
 
 
-class TestCacheLayer:
-    def test_load_or_parse_writes_cache(self, tmp_path):
-        # Copy fixture to tmp so we don't pollute the real fixture dir.
-        proj = tmp_path / "proj"
-        (proj / "src").mkdir(parents=True)
-        (proj / "src" / "Foo.php").write_text(
-            "<?php\nnamespace App;\nclass Foo { public function bar(): void {} }\n"
-        )
-        cache = proj / "cache" / "call-graph.json"
-        result = call_graph.load_or_parse(proj, cache_file=cache)
-        assert "App\\Foo::bar" in result["symbols"]
-        assert cache.exists()
+PHP = "<?php\nnamespace App;\n"
 
-    def test_returns_cached_on_second_call_when_unchanged(self, tmp_path, monkeypatch):
-        proj = tmp_path / "proj"
-        (proj / "src").mkdir(parents=True)
-        (proj / "src" / "Foo.php").write_text(
-            "<?php\nnamespace App;\nclass Foo { public function bar(): void {} }\n"
-        )
-        cache = proj / "cache" / "call-graph.json"
-        call_graph.load_or_parse(proj, cache_file=cache)
 
-        # Second call must NOT re-parse — sentinel by monkey-patching parse.
-        called = []
-        original_parse = call_graph.parse
-        monkeypatch.setattr(call_graph, "parse", lambda *a, **kw: (called.append(1) or original_parse(*a, **kw)))
-        result = call_graph.load_or_parse(proj, cache_file=cache)
-        assert called == [], "parse() should not be invoked when cache is valid"
-        assert "App\\Foo::bar" in result["symbols"]
+def _project(tmp_path: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return tmp_path
 
-    def test_invalidates_when_file_changes(self, tmp_path):
-        proj = tmp_path / "proj"
-        (proj / "src").mkdir(parents=True)
-        foo = proj / "src" / "Foo.php"
-        foo.write_text("<?php\nnamespace App;\nclass Foo { public function old(): void {} }\n")
-        cache = proj / "cache" / "call-graph.json"
-        call_graph.load_or_parse(proj, cache_file=cache)
 
-        import os
-        import time
-        time.sleep(0.05)  # ensure mtime changes on filesystems with low resolution
-        foo.write_text("<?php\nnamespace App;\nclass Foo { public function fresh(): void {} }\n")
-        os.utime(foo, None)
+class TestIncrementalParse:
+    def test_only_a_changed_file_is_parsed_again(self, tmp_path, monkeypatch):
+        proj = _project(tmp_path, {
+            "src/Foo.php": PHP + "class Foo { public function old(): void {} }",
+            "src/Bar.php": PHP + "class Bar { public function run(): void {} }",
+        })
+        call_graph.parse(proj)
+        parsed = []
+        real = call_graph.parse_php
+        monkeypatch.setattr(call_graph, "parse_php", lambda src, rel: parsed.append(rel) or real(src, rel))
+        _project(proj, {"src/Foo.php": PHP + "class Foo { public function fresh(): void {} }"})
+        (proj / "src" / "Bar.php").rename(proj / "src" / "Moved.php")
 
-        result = call_graph.load_or_parse(proj, cache_file=cache)
-        assert "App\\Foo::fresh" in result["symbols"]
-        assert "App\\Foo::old" not in result["symbols"]
+        result = call_graph.parse(proj)
+
+        assert parsed == ["src/Foo.php", "src/Moved.php"]
+        assert set(result["symbols"]) == {"App\\Foo::fresh", "App\\Bar::run"}
+        assert result["symbols"]["App\\Bar::run"]["file"] == "src/Moved.php"
+
+    def test_resolved_targets_do_not_leak_into_the_next_parse(self, tmp_path):
+        """Whether a call lands on the parent depends on other files, which may change."""
+        proj = _project(tmp_path, {
+            "src/Base.php": PHP + "class Base { public function save(): void {} }",
+            "src/Child.php": PHP + "class Child extends Base { public function go() { $this->save(); } }",
+        })
+        assert _find_edge(call_graph.parse(proj), "App\\Child::go", "App\\Base::save")
+
+        _project(proj, {"src/Base.php": PHP + "class Base {}"})
+
+        assert _find_edge(call_graph.parse(proj), "App\\Child::go", "App\\Child::save")
+
+
+class TestNullableReceivers:
+    def test_nullable_and_union_types_and_nullsafe_calls(self, tmp_path):
+        proj = _project(tmp_path, {"src/Foo.php": PHP + """
+class Foo {
+    private ?Mailer $mailer = null;
+    public function __construct(private readonly ?Clock $clock, private Cache|null $cache, private A|B $either) {}
+    public function go(?User $user) {
+        $this->mailer->send();
+        $this->clock?->now();
+        $this->cache->get();
+        $this->either->which();
+        $user?->getName();
+        $this?->em?->getRepository(Order::class)?->findOpen();
+    }
+}"""})
+        targets = {e["to"] for e in call_graph.parse(proj)["edges"]}
+        assert targets == {
+            "App\\Mailer::send", "App\\Clock::now", "App\\Cache::get", "App\\User::getName",
+            "App\\Repository\\OrderRepository::findOpen",
+        }
+
+
+class TestTrace:
+    @staticmethod
+    def _graph(*edges: tuple[str, str]) -> dict:
+        names = {name for edge in edges for name in edge}
+        return {
+            "symbols": {name: {} for name in names},
+            "edges": [
+                {"from": a, "to": b, "kind": "call", "confidence": 1.0, "evidence": ""} for a, b in edges
+            ],
+        }
+
+    def test_shared_callee_is_expanded_once_where_it_is_nearest(self):
+        graph = self._graph(("root", "a"), ("a", "b"), ("b", "shared"), ("root", "shared"), ("shared", "leaf"))
+
+        tree = call_graph.trace(graph, "root", max_depth=3)
+
+        a, shared = tree["children"]
+        assert [c["symbol"] for c in shared["children"]] == ["leaf"]
+        deep = a["children"][0]["children"][0]
+        assert (deep["symbol"], deep["truncated"], deep["children"]) == ("shared", "repeat", [])
+
+    def test_cycle_is_still_called_a_cycle(self):
+        tree = call_graph.trace(self._graph(("root", "a"), ("a", "root")), "root")
+        assert tree["children"][0]["children"][0]["truncated"] == "cycle"
 
 
 class TestTrace:
@@ -605,8 +647,9 @@ class TestResolveFetchEdges:
             "classes": {},
             "stats": {},
         }
-        routes = {"routes": {
-            "/api/session/start": {
+        routes = {"routes": [
+            {
+                "path": "/api/session/start",
                 "methods": ["POST"],
                 "controller": "App\\Controller\\Api\\SessionApiController",
                 "action": "start",
@@ -615,7 +658,7 @@ class TestResolveFetchEdges:
                 "services": [],
                 "name": "api_session_start",
             },
-        }}
+        ]}
         call_graph.resolve_fetch_edges(graph, routes)
         edge = graph["edges"][0]
         assert edge["to"] == "App\\Controller\\Api\\SessionApiController::start"
@@ -631,8 +674,9 @@ class TestResolveFetchEdges:
             "classes": {},
             "stats": {},
         }
-        routes = {"routes": {
-            "/api/session/{id}/status": {
+        routes = {"routes": [
+            {
+                "path": "/api/session/{id}/status",
                 "methods": ["GET"],
                 "controller": "App\\Controller\\Api\\SessionApiController",
                 "action": "status",
@@ -641,7 +685,7 @@ class TestResolveFetchEdges:
                 "services": [],
                 "name": "api_session_status",
             },
-        }}
+        ]}
         call_graph.resolve_fetch_edges(graph, routes)
         edge = graph["edges"][0]
         assert edge["to"] == "App\\Controller\\Api\\SessionApiController::status"
@@ -657,8 +701,21 @@ class TestResolveFetchEdges:
             "classes": {},
             "stats": {},
         }
-        call_graph.resolve_fetch_edges(graph, {"routes": {}})
+        call_graph.resolve_fetch_edges(graph, {"routes": []})
         assert graph["edges"][0]["to"] == "fetch:GET /api/nope"
+
+    def test_method_picks_the_action_and_the_query_string_is_ignored(self):
+        def edge(target: str) -> dict:
+            return {"from": "js:x::y", "to": target, "kind": "fetch", "confidence": 1.0, "evidence": "x"}
+
+        def route(path: str, methods: list[str], action: str) -> dict:
+            return {"path": path, "methods": methods, "controller": "C", "action": action}
+
+        graph = {"edges": [edge("fetch:DELETE /a/*"), edge("fetch:PUT /a/*"), edge("fetch:POST /any?page=*")]}
+        call_graph.resolve_fetch_edges(graph, {"routes": [
+            route("/a/{id}", ["PUT"], "update"), route("/a/{id}", ["DELETE"], "remove"), route("/any", [], "any"),
+        ]})
+        assert [e["to"] for e in graph["edges"]] == ["C::remove", "C::update", "C::any"]
 
 
 class TestRealCodebase:

@@ -71,10 +71,14 @@ class Recognizer:
     ``normalize`` returns the canonical value, or ``None`` to REJECT the match
     (e.g. an IPv4-shaped token whose octets are out of range). Rejection keeps
     the regexes loose and readable while precision lives in one place.
+
+    ``hints`` are literals of which every match contains at least one: a text
+    without any of them is not searched at all.
     """
     name: str
     pattern: re.Pattern
     normalize: Callable[[str], str | None]
+    hints: tuple[str, ...] = ()
 
 
 # ── Recognizers (conservative, high-precision) ─────────────────────────
@@ -153,10 +157,10 @@ def _norm_path(surface: str) -> str | None:
 # PascalCase class names that are load-bearing by convention. ``Command`` is
 # deliberately excluded (the ``app:`` recognizer already covers commands and a
 # bare ``...Command`` PascalCase token is lower-precision).
-_SVC_RE = re.compile(
-    r"\b[A-Z][A-Za-z0-9]*"
-    r"(?:Service|Repository|Controller|Handler|Subscriber|Listener|Factory)\b"
+_SVC_SUFFIXES = (
+    "Service", "Repository", "Controller", "Handler", "Subscriber", "Listener", "Factory",
 )
+_SVC_RE = re.compile(rf"\b[A-Z][A-Za-z0-9]*(?:{'|'.join(_SVC_SUFFIXES)})\b")
 
 
 def _norm_service(surface: str) -> str | None:
@@ -165,23 +169,18 @@ def _norm_service(surface: str) -> str | None:
 
 RECOGNIZERS: list[Recognizer] = [
     Recognizer("host", _IPV4_RE, _norm_host),
-    Recognizer("command", _CMD_RE, _norm_cmd),
-    Recognizer("role", _ROLE_RE, _norm_role),
-    Recognizer("envvar", _ENV_RE, _norm_env),
-    Recognizer("url", _URL_RE, _norm_url),
-    Recognizer("path", _PATH_RE, _norm_path),
-    Recognizer("service", _SVC_RE, _norm_service),
+    Recognizer("command", _CMD_RE, _norm_cmd, hints=("app:",)),
+    Recognizer("role", _ROLE_RE, _norm_role, hints=("ROLE_",)),
+    Recognizer("envvar", _ENV_RE, _norm_env, hints=tuple(f"_{suffix}" for suffix in sorted(_ENV_SUFFIXES))),
+    Recognizer("url", _URL_RE, _norm_url, hints=("://",)),
+    Recognizer("path", _PATH_RE, _norm_path, hints=("src/", "templates/", "assets/", "config/")),
+    Recognizer("service", _SVC_RE, _norm_service, hints=_SVC_SUFFIXES),
 ]
 
 
 # ── Masking ────────────────────────────────────────────────────────────
 
 _SRC_ANCHOR_RE = re.compile(r"\[src:[^\]]*\]")
-
-
-def _blank(match: re.Match) -> str:
-    """Replace a region with spaces, preserving newlines (offset-stable)."""
-    return re.sub(r"[^\n]", " ", match.group(0))
 
 
 def mask(body: str) -> str:
@@ -193,7 +192,7 @@ def mask(body: str) -> str:
     counting them as ``path`` entities would double-represent one thing.
     """
     masked = crosslink.mask_non_prose(body)
-    return _SRC_ANCHOR_RE.sub(_blank, masked)
+    return _SRC_ANCHOR_RE.sub(crosslink.blank, masked)
 
 
 # ── Extraction ─────────────────────────────────────────────────────────
@@ -208,6 +207,8 @@ def extract(body: str) -> list[Entity]:
     masked = mask(body)
     found: dict[str, Entity] = {}
     for rec in RECOGNIZERS:
+        if rec.hints and not any(hint in masked for hint in rec.hints):
+            continue
         for m in rec.pattern.finditer(masked):
             surface = m.group(0)
             value = rec.normalize(surface)

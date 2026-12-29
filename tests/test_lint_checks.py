@@ -150,3 +150,14 @@ def test_atomic_write_waits_for_a_reader(tmp_path, monkeypatch) -> None:
 
     assert target.read_text(encoding="utf-8") == "text"
     assert list(tmp_path.iterdir()) == [target]
+
+
+def test_quarantined_slug_cannot_leave_the_wiki(kb) -> None:
+    secret = kb.root.parent / "secret.md"
+    secret.write_text("private", encoding="utf-8")
+    kb.write("a", "text of a")
+
+    text, covered = lint._quarantined_for_review({"concepts/a", "concepts/../../secret", "../secret"})
+
+    assert "text of a" in text and "private" not in text
+    assert covered == {"concepts/a", "concepts/../../secret", "../secret"}, "a malformed flag is dropped"
