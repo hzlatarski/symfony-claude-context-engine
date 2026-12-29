@@ -124,5 +124,5 @@ def test_empty_gemma_collection_falls_back_to_legacy(tmp_path, fresh_chroma, mon
         "articles_gemma2_q4", metadata={"hnsw:space": "cosine"},
         embedding_function=embedder.GemmaChromaEmbeddingFunction(),
     )
-    res = linked_search._query_linked(client, "stimulus", 1, None)
-    assert res["ids"] == [["legacy::observed"]]
+    hits = linked_search._query_linked(client, "stimulus", 1, [], include_quarantined=True)
+    assert [hit["id"] for hit in hits] == ["legacy::observed"]

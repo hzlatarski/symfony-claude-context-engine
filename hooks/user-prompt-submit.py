@@ -11,8 +11,10 @@ Design constraints (in priority order):
   1. NEVER block or break a turn. Any failure → empty context, exit 0.
   2. Zero cost on conversational prompts. The expensive import (mcp_server, which
      parses the PHP/Twig/call graphs) only happens if regex matched an entity.
-  3. Bounded latency. Cap resolved entities; the in-process cache is warmed once
-     and reused across the few builder calls in this single hook process.
+  3. Bounded latency. Cap resolved entities and the text used as a query; the
+     in-process cache is warmed once and reused across the few builder calls in
+     this single hook process. Claude Code kills the hook at its timeout and
+     drops everything, so at SOFT_DEADLINE_S it sends what is ready instead.
 
 Wired in .claude/settings.json:
     "UserPromptSubmit": [{
@@ -27,6 +29,7 @@ import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent          # .../memory-compiler
@@ -42,6 +45,13 @@ MAX_SECTION_CHARS = 1_600
 MAX_TOTAL_CHARS = 9_000
 MAX_CODEBASE_HITS = 3
 MAX_KB_HITS = 4
+# A prompt can carry a pasted log. Embedding thousands of tokens takes seconds
+# and blurs the question, which people write at the start or the end.
+MAX_QUERY_HEAD_CHARS = 1_000
+MAX_QUERY_TAIL_CHARS = 500
+# Below the 12 s hook timeout that install.py writes, with room for the
+# interpreter start that happened before this file ran.
+SOFT_DEADLINE_S = 9.0
 
 # Conceptual-question triggers. When the prompt has NO concrete code entity but
 # DOES read like a why/decision/how question, we run a KB search so the curated
@@ -103,6 +113,9 @@ if "all" in _disabled or "user-prompt-submit" in _disabled:
     sys.exit(0)
 
 
+_emit_lock = threading.Lock()
+
+
 def _emit(context: str, system_message: str = "") -> None:
     """Emit the hook result.
 
@@ -117,8 +130,12 @@ def _emit(context: str, system_message: str = "") -> None:
     }}
     if system_message:
         out["systemMessage"] = system_message
-    print(json.dumps(out))
-    sys.exit(0)
+    # Never released: the main path and the deadline timer can both get here,
+    # and only the first may write. os._exit skips the teardown of Chroma and
+    # ONNX threads, which has nothing left to save in this read-only process.
+    _emit_lock.acquire()
+    print(json.dumps(out), flush=True)
+    os._exit(0)
 
 
 def _bullet_count(section: str) -> int:
@@ -168,6 +185,7 @@ def _resolve_files(prompt: str) -> list[str]:
     existing repo-relative paths. Order-preserving, deduplicated."""
     rels: list[str] = []
     seen: set[str] = set()
+    seen_names: set[str] = set()
 
     def add(rel: str | None) -> None:
         if rel and rel not in seen:
@@ -175,7 +193,10 @@ def _resolve_files(prompt: str) -> list[str]:
             rels.append(rel)
 
     # 1. Explicit paths with a known extension.
-    for raw in _PATH_RE.findall(prompt):
+    for raw in dict.fromkeys(_PATH_RE.findall(prompt)):
+        if len(rels) >= MAX_FILES or len(seen_names) >= MAX_FILES * 4:
+            break  # a pasted stack trace names hundreds; each miss walks src/
+        seen_names.add(raw)
         token = raw.replace("\\", "/").lstrip("./")
         if token.endswith(".js") and not token.endswith("_controller.js"):
             continue  # only Stimulus controllers are in the JS graph
@@ -193,9 +214,10 @@ def _resolve_files(prompt: str) -> list[str]:
             add(_to_rel(_glob_first(f"assets/controllers/{name}") or Path("/nonexistent")))
 
     # 2. PascalCase Symfony classes → src/**/<Class>.php
-    for cls in _CLASS_RE.findall(prompt):
-        if len(rels) >= MAX_FILES:
+    for cls in dict.fromkeys(_CLASS_RE.findall(prompt)):
+        if len(rels) >= MAX_FILES or len(seen_names) >= MAX_FILES * 4:
             break
+        seen_names.add(cls)
         hit = _glob_first(f"src/**/{cls}.php")
         if hit:
             add(_to_rel(hit))
@@ -214,6 +236,13 @@ def _resolve_routes(prompt: str) -> list[tuple[str, str]]:
     return routes[:MAX_ROUTES]
 
 
+def _query_text(prompt: str) -> str:
+    """The part of the prompt used as a search query: its start and its end."""
+    if len(prompt) <= MAX_QUERY_HEAD_CHARS + MAX_QUERY_TAIL_CHARS:
+        return prompt
+    return f"{prompt[:MAX_QUERY_HEAD_CHARS]}\n{prompt[-MAX_QUERY_TAIL_CHARS:]}"
+
+
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + "\n…(truncated)"
 
@@ -226,8 +255,7 @@ def _clip(text: str, limit: int) -> str:
 def _kb_section(prompt: str) -> str:
     """Top curated-KB matches for a conceptual prompt (hybrid BM25+vector).
 
-    Cold cost measured at ~1.3s (import + query) — well inside the hook
-    budget. Uses the same `_search_knowledge_impl` the MCP tool exposes.
+    Uses the same `_search_knowledge_impl` the MCP tool exposes.
     """
     try:
         from scripts.knowledge_mcp_server import _search_knowledge_impl
@@ -300,18 +328,78 @@ def _codebase_section(prompt: str, exclude_rels: set[str]) -> str:
     return "\n".join(lines)
 
 
+class _Collected:
+    """Sections gathered so far. ``emit`` may run at any moment, from the main
+    path when all is done or from the deadline timer with what is ready."""
+
+    def __init__(self) -> None:
+        self.code: list[str] = []
+        self.search: list[str] = []
+        self.fired: list[str] = []
+
+    def emit(self) -> None:
+        sections = self.code + self.search
+        if not sections:
+            _emit("")
+        # Visible marker (systemMessage → shown to the user; additionalContext
+        # is not). Pure ASCII — a Unicode marker (emoji / × / →) risks a cp1252
+        # render fault on Windows terminals, which would defeat the whole point
+        # of a visible line.
+        marker = "[code-intel] auto-fetch: " + ", ".join(self.fired)
+        header = (
+            "## Auto-fetched context\n\n"
+            "Pulled automatically from the memory-compiler MCP servers so you don't "
+            f"re-derive it: `{PROJECT_SLUG}-code-intel` for *what connects to what* "
+            f"(dependencies, routes, call chains) and `{PROJECT_SLUG}-knowledge` for *why it "
+            "was built this way* (curated articles). Treat the code structure as "
+            "ground truth. For anything not shown — deeper chains, template "
+            "inheritance, full articles — unlock and call the MCP tools "
+            "(`get_file_deps`, `trace_route`, `impact_of_change`, `get_article`, "
+            "`search_knowledge`).\n\n"
+        )
+        _emit(_clip(header + "\n\n".join(sections), MAX_TOTAL_CHARS), marker)
+
+
+def _collect_code(found: _Collected, files: list[str], routes: list[tuple[str, str]]) -> None:
+    """Structure from the code graph for the named files and routes."""
+    from scripts.mcp_server import _build_file_deps, _build_trace_route
+
+    miss_markers = ("not found", "Unknown file type", "No route found")
+
+    def collect(build, args: tuple[str, ...], heading: str) -> int:
+        try:
+            out = build(*args)
+        except Exception:
+            return 0  # one broken lookup must not drop the others
+        if not out or any(marker in out for marker in miss_markers):
+            return 0
+        found.code.append(f"### {heading}\n{_clip(out, MAX_SECTION_CHARS)}")
+        return 1
+
+    n_deps = sum(collect(_build_file_deps, (rel,), f"`{rel}`") for rel in files)
+    if n_deps:
+        found.fired.append(f"deps x{n_deps}")
+    n_trace = sum(
+        collect(_build_trace_route, route, f"Route trace: {' '.join(route)}") for route in routes
+    )
+    if n_trace:
+        found.fired.append(f"route-trace x{n_trace}")
+
+
 def main() -> None:
     # 1. Read the prompt (stdin JSON). Failure → no-op.
     try:
         payload = json.loads(sys.stdin.read() or "{}")
-        if not isinstance(payload, dict):
-            _emit("")
-        prompt = payload.get("prompt", "") or ""
-    except (json.JSONDecodeError, ValueError):
+    except ValueError:
+        payload = {}
+    prompt = payload.get("prompt") if isinstance(payload, dict) else None
+    if not isinstance(prompt, str) or not prompt.strip():
         _emit("")
 
-    if not prompt.strip():
-        _emit("")
+    found = _Collected()
+    deadline = threading.Timer(SOFT_DEADLINE_S, found.emit)
+    deadline.daemon = True
+    deadline.start()
 
     # 2. Cheap entity extraction + conceptual sniff. If nothing at all matched,
     #    exit before any costly import — conversational prompts pay only regex.
@@ -325,81 +413,31 @@ def main() -> None:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
 
-    # 3. Code-intel sections (structure from the graph). Failure-isolated so a
-    #    parse error here still lets the KB section below run.
-    code_sections: list[str] = []
-    n_deps = 0
-    n_trace = 0
+    # 3. Code-intel sections. Failure-isolated so a parse error here still lets
+    #    the search sections below run.
     if files or routes:
         try:
-            from scripts.mcp_server import _build_file_deps, _build_trace_route
-
-            _MISS_MARKERS = ("not found", "Unknown file type", "No route found")
-
-            for rel in files:
-                out = _build_file_deps(rel)
-                if out and not any(m in out for m in _MISS_MARKERS):
-                    code_sections.append(f"### `{rel}`\n{_clip(out, MAX_SECTION_CHARS)}")
-                    n_deps += 1
-
-            for method, path in routes:
-                out = _build_trace_route(method, path)
-                if out and not any(m in out for m in _MISS_MARKERS):
-                    code_sections.append(
-                        f"### Route trace: {method} {path}\n{_clip(out, MAX_SECTION_CHARS)}"
-                    )
-                    n_trace += 1
+            _collect_code(found, files, routes)
         except Exception:
-            pass  # keep whatever succeeded
+            pass
 
-    # 4. Retrieval sections (curated KB + semantically-related code). These load
-    #    Chroma once; both share the import cost. Related-code now also fires on
+    # 4. Search sections (curated KB + semantically-related code). These load
+    #    Chroma once; both share the import cost. Related-code also fires on
     #    conceptual/code-work prompts (not only when a file is named) so ordinary
     #    "fix/where-is/how-does" questions surface code, not just the KB.
-    kb_sections: list[str] = []
-    n_kb = 0
-    n_related = 0
+    query = _query_text(prompt)
     if conceptual:
-        s = _kb_section(prompt)
-        if s:
-            n_kb = _bullet_count(s)
-            kb_sections.append(_clip(s, MAX_SECTION_CHARS))
+        section = _kb_section(query)
+        if section:
+            found.search.append(_clip(section, MAX_SECTION_CHARS))
+            found.fired.append(f"KB x{_bullet_count(section)}")
     if files or conceptual or codey:
-        s = _codebase_section(prompt, set(files))
-        if s:
-            n_related = _bullet_count(s)
-            kb_sections.append(_clip(s, MAX_SECTION_CHARS))
+        section = _codebase_section(query, set(files))
+        if section:
+            found.search.append(_clip(section, MAX_SECTION_CHARS))
+            found.fired.append(f"related-code x{_bullet_count(section)}")
 
-    all_sections = code_sections + kb_sections
-    if not all_sections:
-        _emit("")
-
-    # Visible marker (systemMessage → shown to the user; additionalContext is not).
-    # Pure ASCII — a Unicode marker (emoji / × / →) risks a cp1252 render fault
-    # on Windows terminals, which would defeat the whole point of a visible line.
-    fired: list[str] = []
-    if n_deps:
-        fired.append(f"deps x{n_deps}")
-    if n_trace:
-        fired.append(f"route-trace x{n_trace}")
-    if n_related:
-        fired.append(f"related-code x{n_related}")
-    if n_kb:
-        fired.append(f"KB x{n_kb}")
-    marker = ("[code-intel] auto-fetch: " + ", ".join(fired)) if fired else ""
-
-    header = (
-        "## Auto-fetched context\n\n"
-        "Pulled automatically from the memory-compiler MCP servers so you don't "
-        f"re-derive it: `{PROJECT_SLUG}-code-intel` for *what connects to what* "
-        f"(dependencies, routes, call chains) and `{PROJECT_SLUG}-knowledge` for *why it "
-        "was built this way* (curated articles). Treat the code structure as "
-        "ground truth. For anything not shown — deeper chains, template "
-        "inheritance, full articles — unlock and call the MCP tools "
-        "(`get_file_deps`, `trace_route`, `impact_of_change`, `get_article`, "
-        "`search_knowledge`).\n\n"
-    )
-    _emit(_clip(header + "\n\n".join(all_sections), MAX_TOTAL_CHARS), marker)
+    found.emit()
 
 
 if __name__ == "__main__":

@@ -33,6 +33,9 @@ INDEX_FILE = KNOWLEDGE_DIR / "index.md"
 LOG_FILE = KNOWLEDGE_DIR / "log.md"
 STATE_FILE = SCRIPTS_DIR / "state.json"
 SOURCES_FILE = ROOT_DIR / "sources.yaml"
+# Derived files that are rebuilt on demand and safe to delete. Outside
+# knowledge/ on purpose: the wiki-writing agent may edit anything in there.
+CACHE_DIR = ROOT_DIR / ".cache"
 
 # ── Vector store ─────────────────────────────────────────────────────
 # Keep the active database in a replaceable child directory so a verified

@@ -34,6 +34,7 @@ import numpy as np
 import onnxruntime as ort
 from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
 from chromadb.utils.embedding_functions import register_embedding_function
+from chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2 import ONNXMiniLM_L6_V2
 from filelock import FileLock
 from tokenizers import Tokenizer
 
@@ -180,6 +181,44 @@ def get_model(download: bool = False) -> GemmaOnnx:
             if _model is None:
                 _model = GemmaOnnx(ensure_model(download=download))
     return _model
+
+
+_minilm: ONNXMiniLM_L6_V2 | None = None
+_minilm_lock = threading.Lock()
+
+
+class SharedMiniLM(EmbeddingFunction[Documents]):
+    """Chroma's default embedder, loaded once per process.
+
+    ``DefaultEmbeddingFunction`` builds a new ``ONNXMiniLM_L6_V2`` on every call
+    and so reloads the model for every query and every write batch: 300-600 ms
+    each, against 20 ms with a loaded one. Same model, same vectors, and the
+    same name, so it is valid for collections that were created without it.
+
+    Must not inherit from ``DefaultEmbeddingFunction``: Chroma ignores an
+    instance of that class and builds its own from the collection's config.
+    """
+
+    def __init__(self) -> None:
+        pass
+
+    def __call__(self, input: Documents) -> Embeddings:
+        global _minilm
+        with _minilm_lock:
+            if _minilm is None:
+                _minilm = ONNXMiniLM_L6_V2()
+            return _minilm(input)
+
+    @staticmethod
+    def name() -> str:
+        return "default"
+
+    def get_config(self) -> dict[str, Any]:
+        return {}
+
+    @staticmethod
+    def build_from_config(config: dict[str, Any]) -> "SharedMiniLM":
+        return SharedMiniLM()
 
 
 @register_embedding_function

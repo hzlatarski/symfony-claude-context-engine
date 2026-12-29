@@ -19,6 +19,7 @@ import json
 from typing import Any
 
 import chroma_client
+import embedder
 from config import CHROMA_COLLECTION_CODEBASE
 
 _lock = chroma_client.lock
@@ -33,6 +34,7 @@ def _codebase_collection():
     return _get_client().get_or_create_collection(
         name=CHROMA_COLLECTION_CODEBASE,
         metadata={"hnsw:space": "cosine"},
+        embedding_function=embedder.SharedMiniLM(),
     )
 
 
@@ -150,16 +152,7 @@ def search_codebase(
     file_type: str | None = None,
 ) -> list[dict[str, Any]]:
     """Semantic search over indexed source code chunks."""
-    conditions: list[dict[str, Any]] = []
-    if file_type is not None:
-        conditions.append({"file_type": {"$eq": file_type}})
-
-    where: dict[str, Any] | None = None
-    if len(conditions) == 1:
-        where = conditions[0]
-    elif conditions:
-        where = {"$and": conditions}
-
+    where = {"file_type": {"$eq": file_type}} if file_type is not None else None
     with _lock:
         result = _codebase_collection().query(
             query_texts=[query],

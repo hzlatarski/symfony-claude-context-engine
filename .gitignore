@@ -6,6 +6,9 @@ __pycache__/
 *.pyc
 .venv/
 
+# Derived caches, rebuilt on demand
+.cache/
+
 # Runtime state
 scripts/state.json
 scripts/state.json.*

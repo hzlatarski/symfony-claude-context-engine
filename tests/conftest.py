@@ -44,6 +44,7 @@ def _redirect_state_file(tmp_path, monkeypatch):
     sandbox = tmp_path / "state.json"
     monkeypatch.setattr(config, "STATE_FILE", sandbox, raising=False)
     monkeypatch.setattr(utils, "STATE_FILE", sandbox, raising=False)
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path / ".cache")
     return sandbox
 
 
