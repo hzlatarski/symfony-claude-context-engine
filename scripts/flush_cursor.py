@@ -27,9 +27,11 @@ from filelock import FileLock
 
 STATE_FILE = Path(__file__).resolve().parent / "flush-cursors.json"
 
-# Cap the number of sessions tracked so last-flush.json cannot grow without
+# Cap the number of sessions tracked so the cursor file cannot grow without
 # bound. Sessions are pruned oldest-first by their recorded cursor write order.
-MAX_TRACKED_SESSIONS = 50
+# A pruned session that comes back is summarized again from its first turn, so
+# the cap is far above what a busy project uses in a few weeks (~40 KB of JSON).
+MAX_TRACKED_SESSIONS = 500
 
 
 def _load_state(state_file: Path | None = None) -> dict:

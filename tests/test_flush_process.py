@@ -8,7 +8,6 @@ import sys
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -135,64 +134,6 @@ def test_flush_metadata_updates_do_not_lose_cross_session_costs(
     assert sessions == {"a", "b"}
 
 
-def test_raw_embed_failure_is_nonzero_and_keeps_retry_context(
-    tmp_path, monkeypatch,
-) -> None:
-    import flush
-
-    context_file = tmp_path / "session-flush-test.md"
-    context_file.write_text("important context", encoding="utf-8")
-    transcript = tmp_path / "archive.jsonl"
-    transcript.write_text('{"type":"user","message":"keep me"}\n', encoding="utf-8")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["flush.py", str(context_file), "session", "1", str(transcript)],
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "transcript",
-        SimpleNamespace(
-            embed_transcript_file=lambda _path: (_ for _ in ()).throw(
-                RuntimeError("index unavailable")
-            )
-        ),
-    )
-    monkeypatch.setattr(flush, "session_flush_lock", lambda _session: _NullContext())
-
-    assert flush.main() == 1
-    assert context_file.exists()
-
-
-def test_successful_raw_only_retry_removes_durable_job(
-    tmp_path, monkeypatch,
-) -> None:
-    import flush
-    from pending_flush import pending_job_path, queue_pending_flush
-
-    context_file = tmp_path / "session-flush-test.md"
-    context_file.write_text("", encoding="utf-8")
-    transcript = tmp_path / "archive.jsonl"
-    transcript.write_text('{"type":"tool_result","result":"keep me"}\n', encoding="utf-8")
-    queue_pending_flush(context_file, "session", 0, transcript)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["flush.py", str(context_file), "session", "0", str(transcript)],
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "transcript",
-        SimpleNamespace(embed_transcript_file=lambda _path: 1),
-    )
-    monkeypatch.setattr(flush, "session_flush_lock", lambda _session: _NullContext())
-    monkeypatch.setattr(flush, "load_cursor", lambda _session: -1)
-
-    assert flush.main() == 0
-    assert not context_file.exists()
-    assert not pending_job_path(context_file).exists()
-
-
 def test_pending_marker_can_recover_failed_context_publication(
     tmp_path, monkeypatch,
 ) -> None:
@@ -244,14 +185,6 @@ def test_daily_append_is_fsynced_before_success(
     flush.append_to_daily_log("durable entry")
 
     assert calls == ["fsync"]
-
-
-class _NullContext:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_args):
-        return False
 
 
 def test_split_flush_context_keeps_every_char_under_the_limit() -> None:

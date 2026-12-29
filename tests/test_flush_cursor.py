@@ -119,13 +119,14 @@ class TestCursorStore:
         assert flush_cursor.load_cursor("s1", sf) == 0
         assert flush_cursor.load_cursor("s2", sf) == 0
 
-    def test_updating_a_session_keeps_it_from_being_evicted(self, tmp_path):
+    def test_updating_a_session_keeps_it_from_being_evicted(self, tmp_path, monkeypatch):
         """Re-inserting on update makes eviction least-recently-written.
 
         Assigning in place would leave a long-lived session pinned at its
         original position, so it gets evicted while dormant newer sessions
         survive — resetting its cursor to 0 and re-summarizing its history.
         """
+        monkeypatch.setattr(flush_cursor, "MAX_TRACKED_SESSIONS", 10)
         sf = tmp_path / "cursors.json"
         flush_cursor.save_cursor("old", 5, sf)
         for i in range(flush_cursor.MAX_TRACKED_SESSIONS - 1):
@@ -137,7 +138,8 @@ class TestCursorStore:
 
         assert flush_cursor.load_cursor("old", sf) == 6, "recently-written session was evicted"
 
-    def test_store_is_capped(self, tmp_path):
+    def test_store_is_capped(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(flush_cursor, "MAX_TRACKED_SESSIONS", 10)
         sf = tmp_path / "cursors.json"
         for i in range(flush_cursor.MAX_TRACKED_SESSIONS + 25):
             flush_cursor.save_cursor(f"s{i}", 1, sf)

@@ -206,6 +206,27 @@ def file_hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
+def cli_failure_detail(result, limit: int = 500) -> str:
+    """What a failed ``claude`` call said, stdout first.
+
+    The CLI prints the reason ("Prompt is too long", "You've hit your session
+    limit") on stdout and unrelated warnings on stderr. Showing only the first
+    non-empty stream hid the real reason behind those warnings.
+    """
+    streams = ((result.stdout or "").strip(), (result.stderr or "").strip())
+    return " | ".join(text for text in streams if text)[:limit]
+
+
+_USAGE_LIMIT_RE = re.compile(
+    r"hit your (?:\w+ ){0,2}limit|usage limit reached", re.IGNORECASE
+)
+
+
+def is_usage_limit(detail: str) -> bool:
+    """True when a failed ``claude`` call means "try again later", not "bad input"."""
+    return _USAGE_LIMIT_RE.search(detail) is not None
+
+
 def make_stdout_unicode_safe() -> None:
     """Stop ``print()`` of non-ASCII from killing a CLI script on Windows.
 
