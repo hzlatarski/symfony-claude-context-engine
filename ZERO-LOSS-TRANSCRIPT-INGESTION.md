@@ -67,10 +67,13 @@ The transcript archive and raw-index implementation enforces these rules:
   never created keeps its full budget. After `MAX_FLUSH_ATTEMPTS` genuine
   failures the job is retired as `.exhausted` rather than relaunched forever,
   and its complete payload stays readable in that marker.
-- A handed-out job is leased, not owned. `spawned_at` suppresses a second
-  worker for the same job while the lease is live, but the marker is never
-  renamed or hidden: an expired lease always re-offers the job, and a confirmed
-  failure releases the lease immediately.
+- One worker per project works through the queue (`flush.py --drain`), guarded
+  by `.flush-worker.lock`. A hook only writes a job and starts a worker; if one
+  is already running, the new one exits and the running one takes the job. The
+  lock is the operating system's, so a crashed worker releases it.
+- A usage limit or a busy lock is not a failure of the job: the worker stops
+  and no attempt is counted.
+- `flush.py --requeue-exhausted` returns retired jobs to the queue.
 - A structurally unusable record is moved aside as `.corrupt` instead of
   raising, because one bad file must never stop every future capture for every
   session. A record that is merely unreadable right now is left alone for the

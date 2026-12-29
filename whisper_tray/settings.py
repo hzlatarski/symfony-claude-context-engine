@@ -15,8 +15,6 @@ DEFAULTS: dict[str, Any] = {
     "auto_paste": True,
     "microphone": "auto",
     "language": "auto",
-    "whisper_server_url": "http://127.0.0.1:9000",
-    "pill_position": "bottom-center",
     "startup_with_windows": False,
 }
 

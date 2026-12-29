@@ -387,7 +387,3 @@ class Pill:
         self._elapsed_lbl.configure(text="0.0s", fg=TEXT_DIM)
         self._reset_bars()
         self._win.withdraw()
-
-    def set_mode(self, mode: str) -> None:
-        if not self._mode_lock:
-            self._root.after(0, lambda: self._select_mode(mode))

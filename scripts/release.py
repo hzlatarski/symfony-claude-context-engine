@@ -33,6 +33,14 @@ import sys
 from datetime import date
 from pathlib import Path
 
+# Commit subjects carry "→" and "…", which a piped Windows console (cp1252)
+# cannot encode: the preview crashed before anything was written.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parent
 for _p in (str(_ROOT), str(_HERE)):

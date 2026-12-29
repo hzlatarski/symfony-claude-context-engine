@@ -327,7 +327,7 @@ When processing a daily log:
 
 ### 3. Lint (Health Checks)
 
-Seven checks, run periodically:
+Structural checks run for free; one check asks a model:
 
 1. **Broken links** - `[[wikilinks]]` pointing to non-existent articles
 2. **Orphan pages** - Articles with zero inbound links from other articles
@@ -336,6 +336,13 @@ Seven checks, run periodically:
 5. **Contradictions** - Conflicting claims across articles (requires LLM judgment)
 6. **Missing backlinks** - A links to B but B doesn't link back to A
 7. **Sparse articles** - Below 200 words, likely incomplete
+8. **Source anchors** - `[src:path]` anchors whose file does not exist
+9. **Wikilink relations** - `relation::` labels outside the allowed set
+10. **Memory types** - `type:` missing or outside the allowed set
+11. **Near duplicates** - Pairs of articles that say the same thing
+12. **Vector index** - Articles that are missing from it, or in it but deleted
+13. **Low priority** - Articles that never make it into the compiled truth
+14. **Orphan source files** - Records of ingested files that no longer exist
 
 Output: a markdown report with severity levels (error, warning, suggestion).
 
@@ -396,55 +403,51 @@ Hooks are configured in `.claude/settings.json` and fire automatically when you 
 ```json
 {
   "hooks": {
-    "SessionStart": [{ "matcher": "", "hooks": [{ "type": "command", "command": "uv run python hooks/session-start.py", "timeout": 15 }] }],
-    "PreCompact": [{ "matcher": "", "hooks": [{ "type": "command", "command": "uv run python hooks/pre-compact.py", "timeout": 10 }] }],
-    "SessionEnd": [{ "matcher": "", "hooks": [{ "type": "command", "command": "uv run python hooks/session-end.py", "timeout": 10 }] }]
+    "SessionStart": [{ "matcher": "", "hooks": [{ "type": "command", "command": "<prefix> hooks/session-start.py", "timeout": 15 }] }],
+    "UserPromptSubmit": [{ "matcher": "", "hooks": [{ "type": "command", "command": "<prefix> hooks/user-prompt-submit.py", "timeout": 12 }] }],
+    "PreCompact": [{ "matcher": "", "hooks": [{ "type": "command", "command": "<prefix> hooks/pre-compact.py", "timeout": 10 }] }],
+    "SessionEnd": [{ "matcher": "", "hooks": [{ "type": "command", "command": "<prefix> hooks/session-end.py", "timeout": 10 }] }],
+    "PostToolUse": [{ "matcher": "", "hooks": [{ "type": "command", "command": "<prefix> hooks/post-tool-use.py", "timeout": 5 }] }]
   }
 }
 ```
 
-Commands use simple relative paths from the project root. Empty `matcher` catches all events.
+`<prefix>` changes into this folder and names the interpreter of its `.venv`; `install.py` writes it (see `_uv_hook_prefix`). Empty `matcher` catches all events.
 
 ### Hook Details
 
 **`session-start.py`** (SessionStart)
-- Pure local I/O, no API calls, runs in under 1 second
-- Reads `knowledge/index.md` and the most recent daily log
+- Local I/O only, except one version check every six hours
+- Injects `knowledge/index.md`, the compiled truth, the codebase shape and the recent daily log
 - Outputs JSON to stdout: `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "..."}}`
-- Claude sees the knowledge base index at the start of every session
-- Max context: 20,000 characters
+- Max context: `MAX_CONTEXT_CHARS`, with a budget of its own for each part
 
-**`session-end.py`** (SessionEnd)
-- Reads hook input from stdin (JSON with `session_id`, `transcript_path`, `cwd`)
-- Copies the raw JSONL transcript to a temp file (no parsing in the hook - keeps it fast)
-- Spawns `flush.py` as a fully detached background process
-- Recursion guard: exits immediately if `CLAUDE_INVOKED_BY` env var is set
+**`user-prompt-submit.py`** (UserPromptSubmit)
+- Runs only for a prompt that names a file, route or class, or that asks a why/how/decision question
+- Adds dependencies, call chains and matching articles; gives up on what is not ready at `SOFT_DEADLINE_S` and sends the rest
 
-**`pre-compact.py`** (PreCompact)
-- Same architecture as session-end.py
-- Fires before Claude Code auto-compacts the context window
-- Guards against empty `transcript_path` (known Claude Code bug #13668)
-- Critical for long sessions: captures context before summarization discards it
+**`session-end.py`** (SessionEnd) and **`pre-compact.py`** (PreCompact)
+- Share `scripts/capture.py`: archive the raw transcript, cut out the turns not flushed yet, write a pending-job file, start the flush worker
+- Start nothing if `CLAUDE_INVOKED_BY` is set (the hook of a session this tool started itself)
+- PreCompact is critical for long sessions: it captures context before summarization discards it
+
+**`post-tool-use.py`** (PostToolUse)
+- Appends one line per tool call to `knowledge/daily/YYYY-MM-DD.tools.jsonl`
 
 **Why both PreCompact and SessionEnd?** Long-running sessions may trigger multiple auto-compactions before you close the session. Without PreCompact, intermediate context is lost to summarization before SessionEnd ever fires.
 
-### Background Flush Process (`flush.py`)
+### Background Flush Worker (`flush.py --drain`)
 
-Spawned by both hooks as a fully detached background process:
-- **Windows:** `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS` flags
-- **Mac/Linux:** `start_new_session=True`
+Started by both hooks as a fully detached background process, so it survives the hook. Only one worker runs per project; a second one finds the lock taken and exits, and the first one picks up its job.
 
-This ensures flush.py survives after Claude Code's hook process exits.
+**What the worker does for each pending job:**
+1. Summarizes the new turns with `claude -p` on the subscription, without tools. The answer is structured bullet points, or `FLUSH_OK` when nothing is worth saving
+2. Appends the result to `knowledge/daily/YYYY-MM-DD.md` and moves the session's cursor, so no turn is summarized twice
+3. Indexes the archived transcript for `search_raw_daily`
+4. Removes the job. A failed job stays and is tried again by a later worker; a usage limit stops the worker without counting against the job
+5. **End-of-day auto-compilation:** after `COMPILE_AFTER_HOUR` (18:00 local time), if today's log has changed since its last compilation, it starts `compile.py`
 
-**What flush.py does:**
-1. Sets `CLAUDE_INVOKED_BY=memory_flush` env var (prevents recursive hook firing)
-2. Reads the pre-extracted conversation context from the temp `.md` file
-3. Skips if context is empty or if same session was flushed within 60 seconds (deduplication)
-4. Calls Claude Agent SDK (`query()` with `allowed_tools=[]`, `max_turns=2`)
-5. Claude decides what's worth saving - returns structured bullet points or `FLUSH_OK`
-6. Appends result to `daily/YYYY-MM-DD.md`
-7. Cleans up temp context file
-8. **End-of-day auto-compilation:** If it's past 6 PM local time (`COMPILE_AFTER_HOUR = 18`) and today's daily log has changed since its last compilation (hash comparison against `state.json`), spawns `compile.py` as another detached background process. This means compilation happens automatically once a day without needing a cron job or manual trigger.
+A job that failed too often is kept as `.exhausted`, with its full text. `uv run python scripts/flush.py --requeue-exhausted` puts such jobs back in the queue.
 
 ### JSONL Transcript Format
 
@@ -511,7 +514,7 @@ With `--file-back`, creates a Q&A article in `knowledge/qa/` and updates the ind
 
 ### lint.py - Health Checks
 
-Seven checks:
+The core checks (the full list is `checks` in `scripts/lint.py`):
 
 | Check | Type | Catches |
 |-------|------|---------|
@@ -552,7 +555,6 @@ Both are gitignored and regenerated automatically.
 `pyproject.toml` (at project root):
 - `claude-agent-sdk>=0.1.29` - Claude Agent SDK for LLM calls with tool use
 - `python-dotenv>=1.0.0` - Environment variable management
-- `tzdata>=2024.1` - Timezone data
 - Python 3.12+, managed by [uv](https://docs.astral.sh/uv/)
 
 No API key needed - uses Claude Code's built-in credentials at `~/.claude/.credentials.json`.

@@ -12,12 +12,12 @@ A long-term memory system for Claude Code, purpose-built for Symfony projects. S
 
 ## Key Features
 
-- 🖥 **[Web Viewer UI](#web-viewer)** — Read-only FastAPI dashboard at **<http://127.0.0.1:37778>**. One command (`uv run python scripts/viewer.py`), no build step, no auth. Browse articles, daily logs, tool drawer, contradictions, and cost history.
-- 🎙 **[Voice-to-enhanced-prompt](#whisper-prompt)** — Mic page at **<http://127.0.0.1:37778/whisper>**. Speak a question; the pipeline transcribes it locally (faster-whisper, CPU), expands it via Haiku query-expansion, retrieves grounding from the knowledge base, and rewrites it into a fully grounded Claude prompt. Three modes: raw, clean, context.
+- 🖥 **[Web Viewer UI](#web-viewer)** — Read-only FastAPI dashboard at **<http://127.0.0.1:9000>**. One command (`uv run python scripts/viewer.py`), no build step, no auth. Browse articles, daily logs, tool drawer, contradictions, and cost history.
+- 🎙 **[Voice-to-enhanced-prompt](#whisper-prompt)** — Mic page at **<http://127.0.0.1:9000/whisper>**. Speak a question; the pipeline transcribes it locally (faster-whisper, CPU), expands it via Haiku query-expansion, retrieves grounding from the knowledge base, and rewrites it into a fully grounded Claude prompt. Three modes: raw, clean, context.
 - 🖱 **[WhisperTray](#whisptertray)** — Standalone Windows system-tray dictation app. Global hotkey (customizable) starts recording from any window; a floating pill overlay shows state; on stop, the audio is transcribed and enhanced, then auto-pasted back into the window that was focused before recording started.
 - 🧠 **Curated memory, not a grep-pile** — Sessions compile into structured articles with Truth + Timeline format, `[[wikilinks]]`, and `[src:path]` provenance anchors. Human-readable, diffable, Obsidian-compatible.
-- 🏷 **Memory type taxonomy** — Every article is a `fact`, `event`, `discovery`, `preference`, `advice`, or `decision`. First-class filter in `search_knowledge` so "only preferences about testing" is one call.
-- 🔍 **Hybrid BM25 + vector search** — Two dedicated MCP servers: `knowledge-compiler` for semantic+lexical retrieval, `symfony-code-intel` for live codebase structure. Fused via Reciprocal Rank Fusion.
+- 🏷 **Memory type taxonomy** — Every article is a `fact`, `event`, `discovery`, `preference`, `advice`, `decision`, `tension` or `hypothesis`. First-class filter in `search_knowledge` so "only preferences about testing" is one call.
+- 🔍 **Hybrid BM25 + vector search** — Two dedicated MCP servers, named after your project folder: `<project>-knowledge` for semantic+lexical retrieval, `<project>-code-intel` for live codebase structure. Fused via Reciprocal Rank Fusion.
 - ⚡ **Token-efficient retrieval** — `search_knowledge` returns slim ~220-char snippets; `get_articles([slugs])` batch-fetches full bodies only for the winners. ~10× context savings on multi-hit queries.
 - 🛠 **Symfony code intelligence** — Live-parsing MCP tools: `get_codebase_overview`, `get_file_deps`, `get_route_map`, `get_template_graph`, `get_stimulus_map`, `get_hotspots`, `trace_route`, `impact_of_change`, `get_circular_dependencies`. Mtime-cached, sub-second. `trace_route` and `impact_of_change` accept `output_format="mermaid"` for flowchart rendering.
 - 👀 **Live file watcher** — `scripts/watch.py` runs alongside the viewer, debounces filesystem events, and incrementally reindexes both knowledge articles and codebase chunks within ~2s of any save. No more "I edited the article and `search_knowledge` still returns the old version" gap.
@@ -39,7 +39,7 @@ A long-term memory system for Claude Code, purpose-built for Symfony projects. S
 - 🧾 **Zero-loss transcript archive** — `PreCompact` and `SessionEnd` preserve each original Claude JSONL byte-for-byte under the gitignored `knowledge/daily/transcripts/` directory and index message text, tool inputs, tool results, and exact references independently of the lossy daily summary.
 - 🧪 **Anti-drift hardening** — Source anchors, confidence decay (90-day half-life), contradiction quarantine, canary questions, skeptical compile prompt, observed-vs-synthesized zones.
 - 📉 **O(1) prompt cost** — Priority-scored `compiled-truth.md` keeps session-start context constant from 50 articles to 5,000. Upstream compiler scales linearly.
-- 🆓 **Local embeddings, zero API cost** — Bundled `all-MiniLM-L6-v2` ONNX model, ~90 MB one-time download. Chroma runs fully offline.
+- 🆓 **Local embeddings, zero API cost** — EmbeddingGemma 2 (ONNX, ~170 MB) for articles and the smaller `all-MiniLM-L6-v2` (~90 MB) for session transcripts and code. Both are downloaded once per machine; after that everything runs offline.
 - 💾 **Knowledge in git** — Entire store is plain markdown under `knowledge/`. Check it into your repo; your team shares memory via normal `git pull`.
 
 ---
@@ -61,7 +61,7 @@ This engine takes a different bet. It **compiles** your sessions into structured
 
 ### 2. Symfony Code Intelligence (Dedicated MCP Server)
 
-Six pure-Python parsers plus a tree-sitter call graph expose your live codebase as structured data via the `symfony-code-intel` MCP server's nine tools:
+Six pure-Python parsers plus a tree-sitter call graph expose your live codebase as structured data via the `<project>-code-intel` MCP server. The main tools:
 
 | Tool | What it returns |
 |---|---|
@@ -79,7 +79,7 @@ Six pure-Python parsers plus a tree-sitter call graph expose your live codebase 
 | `merge_order_risk(base="main", branches=None)` | Maps each branch's changed files into graph communities. Reports direct file conflicts (same file on 2+ branches) and community-overlap coupling risk (different files, same cluster). Auto-detects branches ahead of `base` when `branches` is omitted. |
 | `find_entity(query, entity_type="")` | "Show me every note about X." Fuzzy-matches `query` against **entities** — named things (hosts, project commands, Symfony roles, env vars, URLs, services, paths) lifted from article prose and joined to the notes that name them via `mentions` edges — and lists each match's mentioning notes. Searches minted `entity:` nodes **and** the `class:`/`file:` code nodes that prose service/path mentions folded into; `entity_type` restricts to a single minted type. The `get_unified_neighbors` "show me around X" without needing X's exact node id. |
 
-Runs live, mtime-cached, under one second. Git intelligence caches to `knowledge/git-intel.json` (HEAD-based invalidation); the symbol-level call graph caches to `knowledge/call-graph.json` (mtime + HEAD invalidation).
+Runs live. Each file's parse result is kept in the server's memory until that file changes, so a question after an edit re-reads one file, not the project. Git intelligence is written to `knowledge/git-intel.json`; the raw `git log` it comes from is kept in `.cache/` and only extended with the new commits.
 
 #### Confidence-scored call graph
 
@@ -116,7 +116,7 @@ A **second** MCP server (`knowledge-compiler`) — separate from the code-intel 
 | `ingest_status()` | Live progress snapshot for the most recent / active `ingest.py` run. Reads `knowledge/.ingest-status.json`. Phases: `idle`, `starting`, `running`, `finished`, `stopped`, `error`. Compare `updated_at` against current time — a stale snapshot during `running` likely means the process crashed silently. |
 | `ingest_stop()` | Cooperative halt for a running ingest. The current Sonnet call (if any) finishes and is checkpointed before the run exits — re-running `ingest.py` resumes from the next unprocessed file via the existing hash-based skip logic. |
 
-Backed by **ChromaDB** with the bundled `all-MiniLM-L6-v2` ONNX embedder — fully local, zero API cost, ~90 MB one-time model download on first use.
+Backed by **ChromaDB** with two local ONNX embedders: EmbeddingGemma 2 for articles, `all-MiniLM-L6-v2` for daily logs, transcripts and code. Zero API cost; each model is downloaded once. The keyword (BM25) index is built from the article files and saved in `.cache/`, so a new process loads it instead of rebuilding it. `MC_EMBEDDER=minilm` switches articles back to the small model.
 
 **Token-efficient two-step retrieval** — inspired by claude-mem's `search → get_observations` split, `search_knowledge` returns just `{slug, title, snippet, distance, metadata}` (~50–100 tokens per hit) so the agent can scan cheaply and then fetch full bodies only for the winners via `get_article(s)`. Saves ~10× context on multi-hit queries where most matches turn out to be irrelevant.
 
@@ -137,7 +137,7 @@ Typical LLM wikis decay: compilers hallucinate, facts contradict earlier facts, 
 
 ### 5. Memory Type Taxonomy
 
-Every article carries a `type:` — one of `fact`, `event`, `discovery`, `preference`, `advice`, `decision`. Used as a first-class filter in `search_knowledge` so you can ask the agent to surface "only preferences about testing" or "only decisions from the last sprint." Unknown values fail `lint.check_memory_types`.
+Every article carries a `type:` — one of `fact`, `event`, `discovery`, `preference`, `advice`, `decision`, `tension` (an unresolved conflict) or `hypothesis` (awaiting evidence). Used as a first-class filter in `search_knowledge` so you can ask the agent to surface "only preferences about testing" or "only decisions from the last sprint." Unknown values fail `lint.check_memory_types`.
 
 ### 6. Structured Tool Drawer (PostToolUse Capture)
 
@@ -235,7 +235,7 @@ resolve in a single hop instead of chaining `search_knowledge` →
 unified graph and partitions it into semantic clusters. Each community
 has a deterministic `label` (assembled from member node labels), a
 `hub_node` (highest-degree member), and an integer `community_id`. The
-partition is cached at `knowledge/communities.json` with a sha1
+partition is cached at `.cache/communities.json` with a sha1
 signature over node IDs + edge endpoints — modifying article metadata
 that doesn't change structure (e.g., a confidence tweak) doesn't bust
 the cache.
@@ -288,11 +288,15 @@ uv run --directory .claude/memory-compiler python install.py
 `install.py` does everything in one shot:
 
 1. Merges Claude Code hooks into `.claude/settings.json` (idempotent — safe to re-run)
-2. Registers MCP servers in `.mcp.json` at your project root
-3. Copies `sources.yaml.example` → `sources.yaml` (skipped if already present)
-4. Runs initial ingest + ChromaDB vector reindex
+2. Registers two MCP servers in `~/.claude.json`, as `<project>-code-intel` and `<project>-knowledge`
+3. Adds a section to your `CLAUDE.md` that tells Claude when to use which tool
+4. Copies `sources.yaml.example` → `sources.yaml` (skipped if already present)
+5. Offers to link Claude Code's own memory folder as a source
+6. Runs initial ingest + ChromaDB vector reindex
 
 After it finishes, edit `sources.yaml` to point at your project's docs and specs, then open Claude Code — the hooks fire automatically on the next session.
+
+To refresh only steps 1–3, for example after an upgrade, run `python install.py --config-only`. It repairs commands that older versions of the installer wrote and leaves your own changes alone. If a settings file is not valid JSON, the installer stops and changes nothing.
 
 #### VS Code: run setup from the Task Runner
 
@@ -307,7 +311,7 @@ This runs the same `install.py` command in the integrated terminal — no manual
 
 ```bash
 uv run --directory .claude/memory-compiler python scripts/viewer.py
-# → http://127.0.0.1:37778
+# → http://127.0.0.1:9000
 ```
 
 ### Manual setup (advanced)
@@ -332,34 +336,39 @@ Merge into your project's `.claude/settings.json`:
 ```json
 {
   "hooks": {
-    "SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": "cd .claude/memory-compiler && uv run python hooks/session-start.py",  "timeout": 15}]}],
-    "PreCompact":   [{"matcher": "", "hooks": [{"type": "command", "command": "cd .claude/memory-compiler && uv run python hooks/pre-compact.py",    "timeout": 10}]}],
-    "SessionEnd":   [{"matcher": "", "hooks": [{"type": "command", "command": "cd .claude/memory-compiler && uv run python hooks/session-end.py",    "timeout": 10}]}],
-    "PostToolUse":  [{"matcher": "", "hooks": [{"type": "command", "command": "cd .claude/memory-compiler && uv run python hooks/post-tool-use.py",  "timeout": 5 }]}]
+    "SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": "cd \"${CLAUDE_PROJECT_DIR:-.}/.claude/memory-compiler\" && unset VIRTUAL_ENV && \".venv/Scripts/python.exe\" hooks/session-start.py", "timeout": 15}]}],
+    "UserPromptSubmit": [{"matcher": "", "hooks": [{"type": "command", "command": "cd \"${CLAUDE_PROJECT_DIR:-.}/.claude/memory-compiler\" && unset VIRTUAL_ENV && \".venv/Scripts/python.exe\" hooks/user-prompt-submit.py", "timeout": 12}]}],
+    "PreCompact": [{"matcher": "", "hooks": [{"type": "command", "command": "cd \"${CLAUDE_PROJECT_DIR:-.}/.claude/memory-compiler\" && unset VIRTUAL_ENV && \".venv/Scripts/python.exe\" hooks/pre-compact.py", "timeout": 10}]}],
+    "SessionEnd": [{"matcher": "", "hooks": [{"type": "command", "command": "cd \"${CLAUDE_PROJECT_DIR:-.}/.claude/memory-compiler\" && unset VIRTUAL_ENV && \".venv/Scripts/python.exe\" hooks/session-end.py", "timeout": 10}]}],
+    "PostToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": "cd \"${CLAUDE_PROJECT_DIR:-.}/.claude/memory-compiler\" && unset VIRTUAL_ENV && \".venv/Scripts/python.exe\" hooks/post-tool-use.py", "timeout": 5}]}]
   }
 }
 ```
 
-`PostToolUse` fires after every tool call Claude Code makes and writes a structured JSONL drawer (`knowledge/daily/YYYY-MM-DD.tools.jsonl`) that `flush.py` later reads as ground-truth input for the Haiku flush summary — see "Structured Tool Drawer" above.
+On macOS and Linux the interpreter is `.venv/bin/python`. Do not write `uv run` here: hooks run in a shell that often cannot find `uv`, and a hook that fails says nothing.
+
+`UserPromptSubmit` adds matching articles and code facts to a prompt that names a file, route or class, or asks why something is the way it is. `PostToolUse` fires after every tool call Claude Code makes and writes a structured JSONL drawer (`knowledge/daily/YYYY-MM-DD.tools.jsonl`) that `flush.py` later reads as ground-truth input for the Haiku flush summary — see "Structured Tool Drawer" above.
 
 #### 3. Register MCP servers
 
-Create or merge `.mcp.json` at your project root:
+Merge into the `mcpServers` object of `~/.claude.json`, with absolute paths:
 
 ```json
 {
   "mcpServers": {
-    "symfony-code-intel": {
-      "command": "uv",
-      "args": ["run", "--directory", ".claude/memory-compiler", "python", "scripts/mcp_server.py"]
+    "myproject-code-intel": {
+      "command": "/abs/path/.claude/memory-compiler/.venv/Scripts/python.exe",
+      "args": ["/abs/path/.claude/memory-compiler/scripts/mcp_server.py"]
     },
-    "knowledge-compiler": {
-      "command": "uv",
-      "args": ["run", "--directory", ".claude/memory-compiler", "python", "scripts/knowledge_mcp_server.py"]
+    "myproject-knowledge": {
+      "command": "/abs/path/.claude/memory-compiler/.venv/Scripts/python.exe",
+      "args": ["/abs/path/.claude/memory-compiler/scripts/knowledge_mcp_server.py"]
     }
   }
 }
 ```
+
+The session-start hook tells Claude these tool names. They are built from the project folder's name: `MyProject` → `myproject`, `My Project` → `my-project`.
 
 #### 4. Seed knowledge and build the vector index
 
@@ -387,7 +396,7 @@ A read-only FastAPI dashboard over the knowledge store. One command, no build st
 
 ```bash
 uv run python scripts/viewer.py
-# → http://127.0.0.1:37778
+# → http://127.0.0.1:9000
 ```
 
 | Route | What it shows |
@@ -400,7 +409,7 @@ uv run python scripts/viewer.py
 | `/contradictions` | Current quarantine list |
 | `/stats` | Chroma collection sizes, recent 20 flush records with per-session costs |
 
-**Design notes.** Dark "tactical" theme — a single-accent tinted dark palette. Memory-type tinting (`fact` blue, `event` amber, `discovery` purple, `preference` pink, `advice` teal, `decision` red) is driven by a single `type_colors` Jinja global so nav chips, badges, and card borders stay in sync — the type-tinted card border idea is borrowed from [thedotmack/claude-mem](https://github.com/thedotmack/claude-mem)'s React viewer. Read-only on principle: no mutation endpoints anywhere, and binding to `127.0.0.1` (not `0.0.0.0`) means it's never accessible from the LAN. Port `37778` is one above claude-mem's `37777` to avoid collision when both tools live on the same box.
+**Design notes.** Dark "tactical" theme — a single-accent tinted dark palette. Memory-type tinting (`fact` blue, `event` amber, `discovery` purple, `preference` pink, `advice` teal, `decision` red) is driven by a single `type_colors` Jinja global so nav chips, badges, and card borders stay in sync — the type-tinted card border idea is borrowed from [thedotmack/claude-mem](https://github.com/thedotmack/claude-mem)'s React viewer. Read-only on principle: no page writes to the knowledge base. The two whisper endpoints accept a POST and start a model run. Binding to `127.0.0.1` (not `0.0.0.0`) keeps the LAN out, and requests that come from another web site in your browser are refused (Host and Origin checks). The default port is `9000`; set `VIEWER_PORT` to change it.
 
 ---
 
@@ -410,7 +419,7 @@ A voice-to-enhanced-prompt pipeline baked into the Web Viewer. Speak a question;
 
 ```bash
 uv run python scripts/viewer.py
-# → http://127.0.0.1:37778/whisper
+# → http://127.0.0.1:9000/whisper
 ```
 
 ### How it works
@@ -451,8 +460,9 @@ After transcription, toggle the **articles**, **code**, and **daily** scope chip
 
 | Env var | Default | Purpose |
 |---------|---------|---------|
-| `MEMORY_COMPILER_MODEL_FLUSH` | `claude-haiku-4-5-20251001` | Used for query expansion |
-| `MEMORY_COMPILER_MODEL_COMPILE` | `claude-sonnet-4-6` | Used for context-grounded rewrite |
+| `MEMORY_COMPILER_MODEL_EXPAND` | `claude-haiku-4-5-20251001` | Used for query expansion |
+| `MEMORY_COMPILER_MODEL_CLEAN` | `claude-haiku-4-5-20251001` | Used for the `clean` mode |
+| `MEMORY_COMPILER_MODEL_REWRITE` | `claude-sonnet-4-6` | Used for context-grounded rewrite |
 | `WHISPER_MODEL_SIZE` | `base` | faster-whisper model size (`tiny`, `base`, `small`, `medium`, `large-v3`) |
 
 ### Cost per utterance
@@ -482,7 +492,7 @@ uv run python whisper_tray/main.py
 
 1. **Global hotkey** — `HotkeyListener` (pynput) fires from any focused window, regardless of which app is in front.
 2. **HWND capture** — at the moment recording begins, `GetForegroundWindow()` saves the target window handle before the pill overlay can steal focus.
-3. **Pill overlay** — a frameless topmost `tk.Toplevel` appears at the bottom of the screen showing recording state (animated braille spinner), mode selector, cancel (✕) and stop (■) buttons, and a `?` help popup.
+3. **Pill overlay** — a frameless topmost `tk.Toplevel` appears at the bottom of the screen showing a live waveform while you speak and a spinner while it works, with a mode selector and stop, cancel and quit buttons. Cancel also stops a result that is still being prepared from being pasted.
 4. **Transcribe + enhance** — audio is handed to `whisper.orchestrator.enhance_from_audio()` in a thread pool; the same Haiku/Sonnet pipeline used by the mic page runs in the background.
 5. **Auto-paste** — `injector.py` copies the result to the clipboard, calls `SetForegroundWindow(hwnd)` to restore the original window's focus, then fires `Ctrl+V`.
 
@@ -594,7 +604,7 @@ uv run python scripts/canary.py --dry-run      # list canaries without running
 
 ### `sources.yaml`
 
-See `sources.yaml.example`. Each source group has an `id`, `type` (markdown built-in; PDF / URL planned), glob `include` / `exclude` patterns, a category tag, and a description.
+See `sources.yaml.example`. Each source group has an `id`, `type` (`markdown`, or `pdf` with an [extractor installed](#pdf-ingestion)), glob `include` / `exclude` patterns, a category tag, and a description.
 
 ### Article Format
 
@@ -706,7 +716,7 @@ search_knowledge {
 
 Each linked project is searched in parallel (vector-only — cross-process BM25 isn't exposed) and merged into the local results via Reciprocal Rank Fusion. Hits are tagged with a `project` field — `"<local>"` for the current project, otherwise the linked project's directory name. Non-existent paths are silently skipped at search time, so a stale `LINKED_PROJECTS` won't break the call.
 
-**Constraints.** All linked projects must use the default Chroma embedder (this engine's bundled ONNX MiniLM). Cross-process BM25 indexes are intentionally not exposed: vector recall is good enough for the "have we seen this elsewhere?" use case, and a shared BM25 corpus would require either a remote service or a tighter coupling between projects than the env-var contract justifies.
+**Constraints.** Each linked project is asked with the model its article index was built with: EmbeddingGemma 2, or MiniLM for an index that was not rebuilt yet. Cross-process BM25 indexes are intentionally not exposed: vector recall is good enough for the "have we seen this elsewhere?" use case, and a shared BM25 corpus would require either a remote service or a tighter coupling between projects than the env-var contract justifies.
 
 ---
 
@@ -778,7 +788,7 @@ Three things do the real work in **Bridges**, each added because the version bef
 - **A community-density ceiling**, per section. Ranked on raw edge betweenness the list is swamped by universal sinks: `EntityManagerInterface::flush` has degree 277, its callers never call each other, and Leiden puts each in its own cluster — so *every call to flush* scored as a high-betweenness, zero-shared-neighbour, cross-community edge. Those are the least surprising links in the codebase. The ceilings differ by section (`code` 1, `article` 3) because the two graphs have very different densities: the article bucket is empty at 1, since `crosslink.py` deliberately densifies it. Override with `--max-pair-edges`.
 - **Degree normalization** — the ranking itself. `surprise = edge betweenness ÷ deg(u)·deg(v)`: traffic carried, divided by the configuration-model expectation that the edge exists at all. The community ceiling turned out to be only a *proxy* for "don't rank utilities" — it depends on where Leiden happens to cut, and deduplicating parallel edges was enough to let `flush` back in. This is the property stated directly, and it is scale-free, so no threshold needs tuning per project.
 
-Zero LLM cost. Cached at `knowledge/salience.json`, invalidated automatically when the graph changes or the ranking logic is revised.
+Zero LLM cost. Cached at `.cache/salience.json`, invalidated automatically when the graph changes or the ranking logic is revised.
 
 ---
 
@@ -939,7 +949,7 @@ uv run python scripts/watch.py
 # 2026-04-26 14:32:11 watch INFO Watcher up. Ctrl-C to stop.
 ```
 
-The watcher classifies each filesystem event into `article` (markdown under `knowledge/concepts/`), `daily` (markdown under `knowledge/daily/`), or `codebase` (any supported extension under `src/`, `assets/`, `templates/`, `config/`). Events are debounced for **2 seconds** of quiet, then dispatched to `reindex_articles()`, `reindex_daily()`, or `index_codebase.reindex_single()` as appropriate. Cross-process locking (see [Cross-process Safety](#cross-process-safety)) means the watcher and a manual `ingest.py` can run simultaneously without corrupting the SQLite-backed Chroma store.
+The watcher classifies each filesystem event into `article` (markdown under `knowledge/concepts/`, `connections/` or `qa/`), `daily` (markdown under `knowledge/daily/`), or `codebase` (any supported extension under `src/`, `assets/`, `templates/`, `config/`). Events are debounced for **2 seconds** of quiet, then dispatched to `reindex_articles()`, `reindex_daily()`, or `index_codebase.reindex_single()` as appropriate. Cross-process locking (see [Cross-process Safety](#cross-process-safety)) means the watcher and a manual `ingest.py` can run simultaneously without corrupting the SQLite-backed Chroma store.
 
 It's a foreground process — `Ctrl-C` shuts down the observer cleanly. Failure of any single reindex is logged but never crashes the watcher loop.
 
@@ -958,7 +968,7 @@ Inspired by [gstack](https://github.com/garrytan/gstack)'s upgrade flow. The eng
    - silence (offline / up-to-date / snoozed / disabled)
 3. **`hooks/session-start.py`** injects the notice as `## Memory Compiler Update Available` into the session context. The agent reads it and runs `/memory-compiler-upgrade`.
 4. **`/memory-compiler-upgrade` skill** (installed at `~/.claude/skills/memory-compiler-upgrade/SKILL.md`) prompts via `AskUserQuestion` with four options:
-   - **Yes, upgrade now** — runs `scripts/upgrade.py` (stash + `git fetch` + `reset --hard origin/main` + migrations + `uv sync`)
+   - **Yes, upgrade now** — runs `scripts/upgrade.py` (`git fetch`, stash, backup branch for unpushed commits, `reset --hard origin/main`, `uv sync`, migrations)
    - **Always keep me up to date** — sets `auto_upgrade: true` in `~/.memory-compiler/config.json`, then upgrades
    - **Not now** — snoozes with escalating backoff (24h → 48h → 1 week)
    - **Never ask again** — sets `update_check: false`; re-enable with `MEMORY_COMPILER_UPDATE_CHECK=1`
@@ -969,9 +979,9 @@ Inspired by [gstack](https://github.com/garrytan/gstack)'s upgrade flow. The eng
 ```
 ~/.memory-compiler/
 ├── config.json            # {auto_upgrade, update_check}
-├── last-update-check      # touch file — 6h cache TTL
+├── last-update-check      # "<epoch> <latest version>" — 6h cache, shared by all projects
 ├── update-snoozed         # "<version> <level> <epoch>"
-└── just-upgraded-from     # written by upgrade.py — consumed once by the skill
+└── just-upgraded-from     # old version + install folder — consumed once by the skill
 ```
 
 ### Manual usage
@@ -998,7 +1008,9 @@ uv run python scripts/upgrade.py
 
 ### Migrations
 
-Place per-version migration scripts under `scripts/migrations/v<X>.<Y>.<Z>.{sh,py}`. The upgrader runs every script whose version is strictly greater than the old `VERSION` and ≤ the new one, in semver order. Scripts must be idempotent. A dependency or migration failure aborts the upgrade, returns non-zero, and does not write the success marker.
+Place per-version migration scripts under `scripts/migrations/v<X>.<Y>.<Z>.{sh,py}`. The upgrader runs every script whose version is strictly greater than the old `VERSION` and ≤ the new one, in semver order. Scripts must be idempotent. A dependency or migration failure aborts the upgrade, returns non-zero, and does not write the success marker. The version the upgrade came from stays noted in `.cache/upgrading-from`, so running `upgrade.py` again repeats what is still owed.
+
+An upgrade does not touch `.claude/settings.json` or `~/.claude.json`. When a release changes how hooks or servers are started, its changelog says to run `python install.py --config-only`.
 
 ---
 
@@ -1006,7 +1018,7 @@ Place per-version migration scripts under `scripts/migrations/v<X>.<Y>.<Z>.{sh,p
 
 Concurrent writers — the watcher, a `SessionEnd` flush, a manual `ingest.py`, a `reindex.py --all` — coordinate via per-collection file locks under `knowledge/chroma/active/.locks/`. Compilation has a separate whole-process lock, and each session flush holds a per-session transaction lock from cursor check through cursor advancement. `state.json` changes use a locked read-modify-fsync-atomic-replace operation, so independent writers do not overwrite one another.
 
-Default acquisition timeout is 60s (configurable via `CHROMA_LOCK_TIMEOUT_SECONDS`). If a process crashes mid-write, the OS releases the lock file handle and the next acquirer reclaims it automatically — no manual cleanup required.
+The default acquisition timeout is 60s (`CHROMA_LOCK_TIMEOUT_SECONDS` in `scripts/config.py`). If a process crashes mid-write, the OS releases the lock file handle and the next acquirer reclaims it automatically — no manual cleanup required.
 
 ---
 

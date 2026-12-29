@@ -9,13 +9,11 @@ dependencies = [
     "pytest>=9.0.3",
     "python-dotenv>=1.0.0",
     "pyyaml>=6.0",
-    "tzdata>=2024.1",
     "chromadb>=0.5.0",
     "onnxruntime>=1.18.0",
     "tokenizers>=0.20.0",
     "huggingface-hub>=0.26.0",
     "numpy>=1.26.0",
-    "rank-bm25>=0.2.2",
     "fastapi>=0.115.0",
     "uvicorn>=0.32.0",
     "jinja2>=3.1.0",
@@ -24,7 +22,6 @@ dependencies = [
     "faster-whisper>=1.0.3",
     "pynput>=1.7.7",
     "sounddevice>=0.5.1",
-    "scipy>=1.14.0",
     "pystray>=0.19.5",
     "Pillow>=11.0.0",
     "pyperclip>=1.9.0",
@@ -41,9 +38,6 @@ dependencies = [
 
 [tool.ruff]
 line-length = 100
-
-[project.scripts]
-whisper-tray = "whisper_tray.main:main"
 
 [tool.pytest.ini_options]
 pythonpath = [".", "scripts"]

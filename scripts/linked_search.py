@@ -85,18 +85,6 @@ def _open(client: Any, name: str, ef: Any) -> Any:
     return client.get_collection(name, embedding_function=ef)
 
 
-def _linked_articles_collection(client: Any) -> Any:
-    """The first non-empty candidate collection, or None."""
-    for name, ef in _linked_candidates():
-        try:
-            collection = _open(client, name, ef)
-            if collection.count() > 0:
-                return collection
-        except Exception:
-            continue
-    return None
-
-
 def _query_linked(
     client: Any,
     query: str,

@@ -19,8 +19,8 @@ Configure in .claude/settings.json:
 import json
 import os
 import re
-import subprocess
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -43,6 +43,7 @@ WIP_FILE = ROOT / "wip.md"
 
 MAX_CONTEXT_CHARS = 60_000
 MAX_LOG_LINES = 30
+UPDATE_PROBE_TIMEOUT_S = 6.0
 MAX_WIP_CHARS = 2_000
 # Knowledge artifacts live in the PROJECT root's knowledge/ dir (written by
 # config.py's KNOWLEDGE_DIR = PROJECT_ROOT / "knowledge"), which is two levels
@@ -234,39 +235,39 @@ def get_cost_summary() -> str | None:
     return "\n".join(parts)
 
 
-def get_update_notice() -> str | None:
-    """Probe for a pending upgrade and return a markdown notice, or None.
+def _probe_update() -> str | None:
+    """Run the update check in this process, for at most ``UPDATE_PROBE_TIMEOUT_S``.
 
-    Runs ``scripts/check_update.py`` as a subprocess with a short timeout.
-    The probe itself caches for 6h, so this runs at most a few times per
-    day; the timeout guarantees we never stall the session if the network
-    is slow.
+    It used to be a second Python, ~250 ms on every session start for what is
+    one small file read except once in six hours. The thread is what bounds
+    that one time: a request timeout does not cover a DNS lookup that hangs.
+    """
+    result: list[str | None] = []
+
+    def run() -> None:
+        try:
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
+            from scripts.check_update import probe
+
+            result.append(probe())
+        except Exception:  # noqa: BLE001 — never the session's problem
+            pass
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(UPDATE_PROBE_TIMEOUT_S)
+    return result[0] if result else None
+
+
+def get_update_notice() -> str | None:
+    """A markdown notice for a pending or a just finished upgrade, or None.
 
     The notice tells the agent the user can run ``/memory-compiler-upgrade``
     to handle the prompt — that skill owns the AskUserQuestion flow,
     snooze logic, and the actual upgrade execution.
     """
-    check_script = ROOT / "scripts" / "check_update.py"
-    if not check_script.exists():
-        return None
-    try:
-        # Use the interpreter already running this hook rather than a bare
-        # ``uv``. ``uv`` is routinely absent from the PATH a restricted shell
-        # hands the hook, and the failure is swallowed below — so the update
-        # check simply stopped happening. sys.executable is the venv Python
-        # that `uv run` would have selected anyway. Same fix as F11.
-        proc = subprocess.run(
-            [sys.executable, str(check_script)],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            timeout=8,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode != 0:
-        return None
-    line = (proc.stdout or "").strip()
+    line = _probe_update()
     if not line:
         return None
     parts = line.split()

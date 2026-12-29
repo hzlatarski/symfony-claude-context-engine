@@ -75,12 +75,8 @@ def test_build_hooks_covers_every_spec(inst) -> None:
         assert entry["timeout"] == timeout
 
 
-@pytest.mark.parametrize("path_str, expected", [
-    ("C:\\Users\\me\\Scripts", "/c/Users/me/Scripts"),
-    ("D:\\tools", "/d/tools"),
-])
-def test_windows_paths_convert_for_git_bash(inst, path_str, expected) -> None:
-    assert inst._to_bash_path(Path(path_str)) == expected
+def test_hooks_find_the_engine_from_a_subfolder(inst) -> None:
+    assert inst._uv_hook_prefix().startswith('cd "${CLAUDE_PROJECT_DIR:-.}/.claude/memory-compiler"')
 
 
 # ── ownership / brokenness predicates ────────────────────────────────────────
@@ -125,16 +121,24 @@ def test_our_hook_recognised_across_spellings(inst, command) -> None:
     {"hooks": []}, {"hooks": "nonsense"}, {}, "not-a-dict", {"hooks": [{}]},
 ])
 def test_malformed_entries_do_not_raise(inst, entry) -> None:
-    assert inst._hook_commands(entry) == []
-    assert inst._hook_command(entry) == ""
+    assert inst._inner_hooks(entry) == []
 
 
-def test_grouped_entry_finds_our_hook_beyond_the_first(inst) -> None:
-    entry = {"hooks": [
+def test_a_neighbour_in_the_same_entry_is_not_overwritten(inst, tmp_path) -> None:
+    """The repair once went to the first hook of the entry, whoever's it was."""
+    existing = {"hooks": {"SessionEnd": [{"matcher": "", "hooks": [
         {"type": "command", "command": "echo unrelated"},
         {"type": "command", "command": BARE},
-    ]}
-    assert BARE in inst._hook_commands(entry)
+    ]}]}}
+    _settings(tmp_path).write_text(json.dumps(existing), encoding="utf-8")
+
+    data = _run_merge(inst, tmp_path)
+
+    assert len(data["hooks"]["SessionEnd"]) == 1
+    neighbour, ours = data["hooks"]["SessionEnd"][0]["hooks"]
+    assert neighbour["command"] == "echo unrelated"
+    assert ours["command"].endswith("hooks/session-end.py")
+    assert not inst._is_broken_uv_command(ours["command"])
 
 
 # ── merge behaviour ──────────────────────────────────────────────────────────
@@ -217,7 +221,7 @@ def test_malformed_existing_entry_does_not_abort_install(inst, tmp_path: Path) -
 
     data = _run_merge(inst, tmp_path)  # must not raise IndexError
 
-    commands = [inst._hook_command(b) for b in data["hooks"]["SessionEnd"]]
+    commands = [h["command"] for b in data["hooks"]["SessionEnd"] for h in inst._inner_hooks(b)]
     assert any(c.endswith("hooks/session-end.py") for c in commands)
 
 
@@ -247,3 +251,125 @@ def test_every_shipped_hook_file_is_registered(inst) -> None:
                if not p.name.startswith("_")}
     registered = {Path(script).name for _e, script, _t in inst._HOOK_SPECS}
     assert shipped == registered, f"unregistered hook files: {shipped - registered}"
+
+
+@pytest.mark.parametrize("former", [
+    'cd .claude/memory-compiler && unset VIRTUAL_ENV && PATH="$PATH:/c/uv" uv run python hooks/session-end.py',
+    'cd .claude/memory-compiler && unset VIRTUAL_ENV && ".venv/Scripts/python.exe" hooks/session-end.py',
+    'cd .claude/memory-compiler && unset VIRTUAL_ENV && ".venv/bin/python" hooks/session-end.py',
+])
+def test_what_older_installers_wrote_is_brought_up_to_date(inst, tmp_path, former) -> None:
+    existing = {"hooks": {"SessionEnd": [
+        {"matcher": "", "hooks": [{"type": "command", "command": former, "timeout": 30}]}
+    ]}}
+    _settings(tmp_path).write_text(json.dumps(existing), encoding="utf-8")
+
+    data = _run_merge(inst, tmp_path)
+
+    (entry,) = data["hooks"]["SessionEnd"]
+    assert entry["hooks"][0]["command"] == f"{inst._uv_hook_prefix()} hooks/session-end.py"
+    assert entry["hooks"][0]["timeout"] == 30
+
+
+@pytest.mark.parametrize("content", ['{"permissions": {"allow": ["x"]},}', "[]", '{"hooks": []}'])
+def test_unreadable_settings_are_never_replaced(inst, tmp_path, content) -> None:
+    path = _settings(tmp_path)
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(SystemExit):
+        _run_merge(inst, tmp_path)
+    assert path.read_text(encoding="utf-8") == content
+
+
+def test_other_settings_and_their_language_are_kept(inst, tmp_path) -> None:
+    path = _settings(tmp_path)
+    path.write_text('{"model": "opus", "note": "Grüße"}', encoding="utf-8")
+    data = _run_merge(inst, tmp_path)
+    assert data["model"] == "opus"
+    assert "Grüße" in path.read_text(encoding="utf-8")
+    assert list(path.parent.iterdir()) == [path], "no temporary file may stay behind"
+
+
+# ── MCP servers ──────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def home(inst, tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(inst, "PROJECT_ROOT", tmp_path / "My Project")
+    return tmp_path
+
+
+def _servers(home) -> dict:
+    return json.loads((home / ".claude.json").read_text(encoding="utf-8"))["mcpServers"]
+
+
+def test_servers_start_without_uv_and_keep_the_users_env(inst, home) -> None:
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": {
+        "other": {"command": "x"},
+        "my-project-knowledge": {
+            "type": "stdio", "command": "uv", "args": ["run"],
+            "env": {"MEMORY_COMPILER_LINKED_PROJECTS": "/a"},
+        },
+    }}), encoding="utf-8")
+
+    inst.merge_mcp_json()
+
+    servers = _servers(home)
+    assert servers["other"] == {"command": "x"}
+    assert set(servers) == {"other", "my-project-knowledge", "my-project-code-intel"}
+    ours = servers["my-project-knowledge"]
+    assert ours["env"] == {"MEMORY_COMPILER_LINKED_PROJECTS": "/a"}
+    assert ours["type"] == "stdio"
+    assert "/.venv/" in ours["command"]
+    (script,) = ours["args"]
+    assert Path(script).is_file() and Path(script).is_absolute()
+
+
+def test_a_second_run_writes_nothing(inst, home) -> None:
+    (home / ".claude.json").write_text("{}", encoding="utf-8")
+    inst.merge_mcp_json()
+    before = {p.name: p.read_bytes() for p in home.iterdir()}
+    inst.merge_mcp_json()
+    assert {p.name: p.read_bytes() for p in home.iterdir()} == before
+
+
+# ── CLAUDE.md and the memory folder ──────────────────────────────────────────
+
+def _patch(inst, monkeypatch, tmp_path, content: str) -> bytes:
+    path = tmp_path / ".claude" / "CLAUDE.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content.encode("utf-8"))
+    monkeypatch.setattr(inst, "CLAUDE_DIR", path.parent)
+    monkeypatch.setattr(inst, "PROJECT_ROOT", tmp_path)
+    inst.patch_claude_md()
+    return path.read_bytes()
+
+
+def test_claude_md_names_the_servers_as_they_are_registered(inst, monkeypatch, tmp_path) -> None:
+    root = tmp_path / "My Project"
+    text = _patch(inst, monkeypatch, root, "# Rules\n").decode("utf-8")
+    assert "mcp__my-project-code-intel__<tool>" in text
+    assert "mcp__my-project-knowledge__<tool>" in text
+    assert "@SLUG@" not in text
+    again = _patch(inst, monkeypatch, root, text).decode("utf-8")
+    assert again == text
+
+
+def test_claude_md_written_by_hand_and_line_ends_are_respected(inst, monkeypatch, tmp_path) -> None:
+    root = tmp_path / "Shop"
+    own = "Use mcp__shop-code-intel__explore first.\n"
+    assert _patch(inst, monkeypatch, root, own) == own.encode("utf-8")
+    assert b"\r" not in _patch(inst, monkeypatch, root, "# Rules\n")
+    assert _patch(inst, monkeypatch, root, "# Rules\r\n").startswith(b"# Rules\r\n")
+
+
+def test_memory_folder_of_a_similarly_named_project_is_not_offered(inst, home) -> None:
+    (home / ".claude" / "projects" / "c--www-AiTutor").mkdir(parents=True)
+    assert inst._find_existing_memory_dir(Path("/srv/Tutor")) is None
+    found = inst._find_existing_memory_dir(Path("/elsewhere/AiTutor"))
+    assert found == home / ".claude" / "projects" / "c--www-AiTutor" / "memory"
+
+
+def test_memory_slug_keeps_the_leading_dash(inst) -> None:
+    from pathlib import PurePosixPath
+
+    assert inst._claude_memory_slug(PurePosixPath("/home/me/some proj")) == "-home-me-some-proj"

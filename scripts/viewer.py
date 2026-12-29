@@ -3,21 +3,23 @@
 A read-only dashboard over the curated articles, daily logs, tool drawer,
 ChromaDB stats, and flush cost history. Server-rendered with Jinja, no
 build step, no React, no static asset pipeline — just ``uv run python
-scripts/viewer.py`` and browse ``http://127.0.0.1:37778``.
+scripts/viewer.py`` and browse ``http://127.0.0.1:9000``.
 
 Design goals:
 
 1. **Read-only.** This is an inspector, not an editor. The viewer never writes
    to ``knowledge/`` or to Chroma. Mistakes in the UI can't corrupt the store.
+   The two POST endpoints (``/api/whisper/*``) do start a model run each.
 2. **Zero-dep frontend.** Vanilla Jinja templates + inline CSS. No JS build,
    no static mount, no CDN. Works offline, boots in ~1s.
 3. **Domain-aware.** The knowledge base has memory types, confidence scores,
    zones, and quarantine state — the UI surfaces those prominently instead
    of rendering everything as generic cards. Type is tinted by color so the
    eye finds facts vs decisions vs events at a glance.
-4. **Bound to localhost by default.** No auth is intentional — the viewer is
-   a local dev tool. Binding to ``127.0.0.1`` makes it inaccessible to other
-   machines on the LAN.
+4. **For this machine's own browser only.** No auth is intentional — the viewer
+   is a local dev tool. Binding to ``127.0.0.1`` keeps other machines out; the
+   Host and Origin checks keep out other *web sites* open in the same browser,
+   which can reach a localhost port just as well (see ``_is_foreign``).
 
 The claude-mem comparison report earlier this session flagged the absence of
 a viewer as one of the few things claude-mem does better than us. This file
@@ -31,11 +33,12 @@ import json
 import os
 import re
 import secrets
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
+from urllib.parse import urlencode, urlsplit
 
 # Bootstrap — same sys.path dance as the MCP servers so the viewer is
 # runnable via ``python scripts/viewer.py`` without needing pytest's
@@ -49,7 +52,7 @@ for path in (str(_ROOT), str(_HERE)):
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile  # noqa: E402
 from pydantic import BaseModel as _BaseModel  # noqa: E402
-from fastapi.responses import HTMLResponse, RedirectResponse  # noqa: E402
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse  # noqa: E402
 from fastapi.templating import Jinja2Templates  # noqa: E402
 from markdown_it import MarkdownIt  # noqa: E402
 
@@ -59,11 +62,15 @@ import logging  # noqa: E402
 
 import config  # noqa: E402
 from compile_truth import strip_frontmatter  # noqa: E402
+from parsers import FileMemo, scan_files  # noqa: E402
 from utils import load_contradictions, resolve_article_path  # noqa: E402
 
 
 logger = logging.getLogger(__name__)
 _DAILY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# The C loader parses the same YAML ~8x faster; absent in some builds of PyYAML.
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+ARTICLES_PER_PAGE = 100
 
 
 # Request model for the /api/whisper/re-enhance endpoint.
@@ -104,7 +111,7 @@ def parse_frontmatter(content: str) -> dict[str, Any]:
         return {}
     fm_text = content[3:end]
     try:
-        parsed = yaml.safe_load(fm_text)
+        parsed = yaml.load(fm_text, Loader=_YAML_LOADER)  # noqa: S506 — a safe loader
     except yaml.YAMLError:
         return {}
     return parsed if isinstance(parsed, dict) else {}
@@ -160,29 +167,17 @@ class ArticleSummary:
     excerpt: str         # first ~200 chars of the body
 
 
-def _iter_article_paths(knowledge_dir: Path) -> Iterable[Path]:
-    """Walk all ``.md`` files under the curated subtrees.
+# Compiled knowledge only — ``daily/``, ``research/`` and top-level files like
+# ``index.md`` are raw inputs or listings, not articles.
+_ARTICLE_DIRS = ("concepts", "connections", "qa")
 
-    Only ``concepts/`` and ``connections/`` are treated as article subtrees —
-    ``daily/``, ``research/``, and top-level files like ``index.md`` are
-    deliberately excluded so the viewer's article list stays focused on
-    compiled knowledge, not raw inputs.
-    """
-    for sub in ("concepts", "connections"):
-        root = knowledge_dir / sub
-        if not root.exists():
-            continue
-        for path in sorted(root.rglob("*.md")):
-            yield path
+# Reading and parsing every article took ~1.4 s per page view on a KB of 1,600.
+_article_memos: dict[str, FileMemo[ArticleSummary]] = {name: FileMemo() for name in _ARTICLE_DIRS}
 
 
-def _summarize_article(path: Path, knowledge_dir: Path) -> ArticleSummary:
-    content = path.read_text(encoding="utf-8", errors="replace")
+def _summarize(content: str, slug: str) -> ArticleSummary:
     fm = parse_frontmatter(content) or {}
     body = strip_frontmatter(content).strip()
-    # Relative slug = path from knowledge/ minus the .md extension.
-    rel = path.relative_to(knowledge_dir).as_posix()
-    slug = rel[:-3] if rel.endswith(".md") else rel
     excerpt = body[:200].replace("\n", " ").strip()
     if len(body) > 200:
         excerpt = excerpt.rstrip() + "…"
@@ -203,9 +198,32 @@ def _summarize_article(path: Path, knowledge_dir: Path) -> ArticleSummary:
     )
 
 
+def _summarize_article(path: Path, knowledge_dir: Path) -> ArticleSummary:
+    slug = path.relative_to(knowledge_dir).as_posix().removesuffix(".md")
+    return _summarize(path.read_text(encoding="utf-8", errors="replace"), slug)
+
+
 def load_all_articles(knowledge_dir: Path) -> list[ArticleSummary]:
-    """Return a summary row for every curated article under ``knowledge_dir``."""
-    return [_summarize_article(p, knowledge_dir) for p in _iter_article_paths(knowledge_dir)]
+    """Return a summary row for every curated article under ``knowledge_dir``.
+
+    An article is quarantined when ``contradictions.json`` says so — that file
+    is where the compiler puts it — or when its own frontmatter does.
+    """
+    quarantined = load_contradictions()
+    articles: list[ArticleSummary] = []
+    for name in _ARTICLE_DIRS:
+        folder = knowledge_dir / name
+
+        def parse(source: bytes, rel: str, prefix: str = name) -> ArticleSummary:
+            slug = f"{prefix}/{rel.removesuffix('.md')}"
+            text = source.decode("utf-8", errors="replace").replace("\r\n", "\n")
+            return _summarize(text, slug)
+
+        for _rel, article in _article_memos[name].read(folder, scan_files(folder, ".md"), parse):
+            if article.slug in quarantined and not article.quarantined:
+                article = replace(article, quarantined=True)
+            articles.append(article)
+    return articles
 
 
 def filter_articles(
@@ -380,6 +398,30 @@ def _chroma_stats() -> dict[str, int]:
 # -----------------------------------------------------------------------------
 
 
+def _is_foreign(request: Request) -> bool:
+    """True when the request does not come from a page this viewer served.
+
+    Any web site open in the same browser can send requests to a localhost
+    port. A name it controls that resolves to 127.0.0.1 (DNS rebinding) even
+    lets it *read* the answers — transcripts, daily logs, source code — so the
+    Host must be a local one. A plain cross-site POST cannot read the answer,
+    but it would start a model run, so its Origin must be ours.
+    """
+    host = request.headers.get("host", "")
+    try:
+        name = urlsplit(f"//{host}").hostname
+    except ValueError:
+        return True
+    if name not in ("127.0.0.1", "localhost", "::1"):
+        return True
+    if request.method in ("GET", "HEAD"):
+        return False
+    origin = request.headers.get("origin")
+    return (origin is not None and origin != f"{request.url.scheme}://{host}") or (
+        request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none")
+    )
+
+
 def create_app(knowledge_dir: Path | None = None) -> FastAPI:
     """Factory returning a configured FastAPI app.
 
@@ -387,23 +429,17 @@ def create_app(knowledge_dir: Path | None = None) -> FastAPI:
     for tests — TestClient can point at a temp dir full of fixture articles
     without touching the real knowledge store.
     """
-    @asynccontextmanager
-    async def _lifespan(app: FastAPI):
-        try:
-            from whisper.transcribe import preload_model
-            preload_model()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("whisper model preload failed at startup: %s", exc)
-        yield
-
-    app = FastAPI(title="memory-compiler viewer", docs_url=None, redoc_url=None, lifespan=_lifespan)
+    app = FastAPI(title="memory-compiler viewer", docs_url=None, redoc_url=None)
     kb = knowledge_dir or config.KNOWLEDGE_DIR
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
         nonce = secrets.token_urlsafe(18)
         request.state.csp_nonce = nonce
-        response = await call_next(request)
+        if _is_foreign(request):
+            response = PlainTextResponse("Forbidden: not a local request", status_code=403)
+        else:
+            response = await call_next(request)
         response.headers["Content-Security-Policy"] = (
             "default-src 'none'; "
             f"script-src 'nonce-{nonce}'; "
@@ -482,16 +518,24 @@ def create_app(knowledge_dir: Path | None = None) -> FastAPI:
     def articles_list(
         request: Request,
         type: str | None = Query(None),
-        min_confidence: float | None = Query(None, ge=0.0, le=1.0),
+        min_confidence: str | None = Query(None),
         quarantine: str = Query("hide", pattern="^(hide|only|all)$"),
         q: str | None = Query(None),
+        page: int = Query(1, ge=1),
     ) -> HTMLResponse:
+        # A string, because the filter form submits an empty field as "".
+        try:
+            threshold = float(min_confidence) if min_confidence else None
+        except ValueError:
+            threshold = -1.0
+        if threshold is not None and not 0.0 <= threshold <= 1.0:
+            raise HTTPException(status_code=422, detail="min_confidence must be between 0 and 1")
         all_articles = load_all_articles(kb)
         type_param = type if type in config.MEMORY_TYPES else None
         filtered = filter_articles(
             all_articles,
             type_filter=type_param,
-            min_confidence=min_confidence,
+            min_confidence=threshold,
             quarantine=quarantine,
             search=q,
         )
@@ -499,17 +543,34 @@ def create_app(knowledge_dir: Path | None = None) -> FastAPI:
         # surfaces above tentative plans — the opposite of the home feed
         # which prioritizes recency.
         filtered = sorted(filtered, key=lambda a: a.confidence, reverse=True)
+        pages = max(1, -(-len(filtered) // ARTICLES_PER_PAGE))
+        page = min(page, pages)
+        first = (page - 1) * ARTICLES_PER_PAGE
+
+        def page_url(number: int) -> str:
+            return "/articles?" + urlencode({
+                "type": type_param or "",
+                "min_confidence": min_confidence or "",
+                "quarantine": quarantine,
+                "q": q or "",
+                "page": number,
+            })
+
         return templates.TemplateResponse(
             request,
             "articles.html",
             {
-                "articles": filtered,
+                "articles": filtered[first:first + ARTICLES_PER_PAGE],
                 "total": len(all_articles),
                 "shown": len(filtered),
                 "type": type_param or "",
-                "min_confidence": min_confidence,
+                "min_confidence": threshold,
                 "quarantine": quarantine,
                 "q": q or "",
+                "page": page,
+                "pages": pages,
+                "previous_url": page_url(page - 1) if page > 1 else None,
+                "next_url": page_url(page + 1) if page < pages else None,
             },
         )
 
@@ -736,8 +797,31 @@ def create_app(knowledge_dir: Path | None = None) -> FastAPI:
             "timings_ms": r.timings_ms,
         }
 
+    model_warmup_started = threading.Event()
+
+    def warm_up_model() -> None:
+        """Load the speech model while the user is still reading the page.
+
+        Not at viewer start: it costs seconds and hundreds of MB, and most
+        visits only look at articles.
+        """
+        if model_warmup_started.is_set():
+            return
+        model_warmup_started.set()
+
+        def load() -> None:
+            try:
+                from whisper import transcribe
+
+                transcribe.preload_model()
+            except Exception as exc:  # noqa: BLE001 — the first recording retries it
+                logger.warning("whisper model preload failed: %s", exc)
+
+        threading.Thread(target=load, daemon=True, name="whisper-warmup").start()
+
     @app.get("/whisper", response_class=HTMLResponse)
     def whisper_page(request: Request) -> HTMLResponse:
+        warm_up_model()
         return templates.TemplateResponse(
             request,
             "whisper.html",
@@ -787,8 +871,8 @@ def main() -> None:
     """Entry point for ``uv run python scripts/viewer.py``.
 
     Bound to ``127.0.0.1`` on purpose — the viewer has zero auth, so it must
-    not be reachable from the LAN. Port 8765 used to avoid Windows Hyper-V
-    dynamic port reservations that commonly block 37778.
+    not be reachable from the LAN. The default port stays below the ranges
+    Windows Hyper-V reserves dynamically; ``VIEWER_PORT`` changes it.
     """
     import uvicorn
     port = int(os.environ.get("VIEWER_PORT", "9000"))

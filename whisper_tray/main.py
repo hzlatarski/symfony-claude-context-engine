@@ -36,8 +36,6 @@ def _run_enhance_task(
     language: str,
     history: History,
     cancel_event: threading.Event,
-    start_record_event: threading.Event,
-    stop_record_event: threading.Event,
     pill_ref: list,
     settings: dict,
     target_hwnd: int = 0,
@@ -45,8 +43,12 @@ def _run_enhance_task(
     enhance_fn: Callable | None = None,
     no_speech_cls: type[Exception] | None = None,
     on_history_updated: Callable | None = None,
+    on_finished: Callable | None = None,
 ) -> None:
     """Run the enhance pipeline in a background thread.
+
+    ``cancel_event`` belongs to this recording alone. The start/stop events do
+    not: the user may already be recording the next one, so they are left alone.
 
     Accepts injectable enhance_fn, inject_fn, and no_speech_cls so unit tests
     can exercise all branches without hitting real LLM/audio APIs.
@@ -93,9 +95,8 @@ def _run_enhance_task(
         if pill_ref[0]:
             pill_ref[0].show_error(f"Error: {exc}"[:40], duration_ms=2000)
     finally:
-        start_record_event.clear()
-        stop_record_event.clear()
-        cancel_event.clear()
+        if on_finished:
+            on_finished()
 
 
 def main() -> None:
@@ -128,15 +129,21 @@ def main() -> None:
     nonlocal_pill: list[Pill | None] = [None]  # mutable cell so closures can reassign
     _active_recording = [False]  # one-shot guard: prevents re-firing every 50 ms
 
-    def on_cancel() -> None:
-        state.cancel_event.set()
-        state.stop_record_event.set()
+    def _reset_recording() -> None:
+        """Back to idle, ready for the next press of the hotkey."""
         recorder.cancel()
-        if nonlocal_pill[0]:
-            nonlocal_pill[0].hide()
-        state.cancel_event.clear()
+        _active_recording[0] = False
         state.stop_record_event.clear()
         state.start_record_event.clear()
+        tray.set_recording(False)
+
+    def on_cancel() -> None:
+        # Stays set: an enhancement that is already running checks it before it
+        # pastes. The next recording gets an event of its own.
+        state.cancel_event.set()
+        _reset_recording()
+        if nonlocal_pill[0]:
+            nonlocal_pill[0].hide()
 
     def on_stop() -> None:
         state.stop_record_event.set()
@@ -220,25 +227,29 @@ def main() -> None:
             on_quit=on_quit,
         )
 
-    def _run_enhance(audio: bytes) -> None:
+    def _run_enhance(audio: bytes, cancel_event: threading.Event) -> None:
+        def on_finished() -> None:
+            if not _active_recording[0]:
+                tray.set_recording(False)
+
         _run_enhance_task(
             audio,
             mode=state.current_mode,
             language=state.settings.get("language", "auto"),
             history=history,
-            cancel_event=state.cancel_event,
-            start_record_event=state.start_record_event,
-            stop_record_event=state.stop_record_event,
+            cancel_event=cancel_event,
             pill_ref=nonlocal_pill,
             settings=state.settings,
             target_hwnd=state.target_hwnd,
             on_history_updated=tray.update_menu,
+            on_finished=on_finished,
         )
 
-    def poll() -> None:
+    def _handle_events() -> None:
         if state.start_record_event.is_set() and not state.stop_record_event.is_set():
             if not _active_recording[0]:
                 _active_recording[0] = True
+                state.cancel_event = threading.Event()
                 try:
                     state.target_hwnd = ctypes.windll.user32.GetForegroundWindow()
                 except Exception:
@@ -249,19 +260,33 @@ def main() -> None:
                 nonlocal_pill[0].show_recording()
                 recorder.start()
 
-        if state.stop_record_event.is_set() and state.start_record_event.is_set():
+        if state.stop_record_event.is_set():
+            state.stop_record_event.clear()
+            if not state.start_record_event.is_set():
+                return
+            state.start_record_event.clear()
             _active_recording[0] = False
             audio = recorder.stop()
             tray.set_recording(False)
-            tray.set_processing()
-            if nonlocal_pill[0]:
-                nonlocal_pill[0].show_processing()
-            state.stop_record_event.clear()
-            state.start_record_event.clear()
-            if not state.cancel_event.is_set() and audio:
-                executor.submit(_run_enhance, audio)
+            if audio:
+                tray.set_processing()
+                if nonlocal_pill[0]:
+                    nonlocal_pill[0].show_processing()
+                executor.submit(_run_enhance, audio, state.cancel_event)
+            elif nonlocal_pill[0]:
+                nonlocal_pill[0].hide()
 
-        root.after(50, poll)
+    def poll() -> None:
+        try:
+            _handle_events()
+        except Exception as exc:  # e.g. the microphone was unplugged
+            logger.exception("recording failed")
+            _reset_recording()
+            if nonlocal_pill[0]:
+                nonlocal_pill[0].show_error(f"Error: {exc}"[:40], duration_ms=2000)
+        finally:
+            # Always: without the next tick the app no longer reacts to anything.
+            root.after(50, poll)
 
     def start_app() -> None:
         tray.start()

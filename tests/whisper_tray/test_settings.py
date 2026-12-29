@@ -9,8 +9,7 @@ from whisper_tray.settings import DEFAULTS, is_first_run, load_settings, save_se
 def test_defaults_have_required_keys():
     required = {
         "hotkey", "hotkey_mode", "enhancement_mode", "mode_lock_enabled",
-        "auto_paste", "microphone", "language", "whisper_server_url",
-        "pill_position", "startup_with_windows",
+        "auto_paste", "microphone", "language", "startup_with_windows",
     }
     assert required <= set(DEFAULTS.keys())
 

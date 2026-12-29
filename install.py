@@ -9,6 +9,10 @@ Full one-liner clone + install:
     git clone https://github.com/hzlatarski/symfony-claude-context-engine.git .claude/memory-compiler
     uv run --directory .claude/memory-compiler python install.py
 
+After an upgrade, to refresh only the registrations (steps 1, 2 and the
+CLAUDE.md section; no model run, no indexing, safe to repeat):
+    uv run --directory .claude/memory-compiler python install.py --config-only
+
 What it does:
     1. Merges Claude Code hooks  →  .claude/settings.json
     2. Registers MCP servers     →  ~/.claude.json  (User scope, per-project slug)
@@ -18,6 +22,7 @@ What it does:
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import platform
@@ -113,56 +118,90 @@ def _confirm(prompt: str, default: bool = True) -> bool:
 
 
 # ── Step 1: merge hooks ───────────────────────────────────────────────────────
+def _read_json_object(path: Path) -> dict:
+    """The JSON object in ``path``; ``{}`` if there is no file.
+
+    Anything else stops the install. These files hold the user's permissions,
+    hooks and sign-in state, so "could not read it, start fresh" would destroy
+    them over one stray comma.
+    """
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        _fail(f"{path} could not be read as JSON: {exc}")
+        _warn("Nothing was changed in it. Fix the file, then run the installer again.")
+        sys.exit(1)
+    if not isinstance(data, dict):
+        _fail(f"{path} does not hold a JSON object. Nothing was changed in it.")
+        sys.exit(1)
+    return data
+
+
+def _write_json(path: Path, data: dict) -> None:
+    """Replace ``path`` in one step: Claude Code may be reading it right now."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+            json.dump(data, tmp, indent=2, ensure_ascii=False)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(name, path)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
 def merge_settings_json() -> None:
     _h1("Merging hooks → .claude/settings.json")
     path = CLAUDE_DIR / "settings.json"
 
-    data: dict = {}
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            _warn("settings.json exists but is not valid JSON — starting fresh")
-
+    data = _read_json_object(path)
     hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        _fail(f'"hooks" in {path} is not an object. Nothing was changed in it.')
+        sys.exit(1)
+
+    built = _build_hooks()
     added = repaired = 0
     for event, script, _timeout in _HOOK_SPECS:
-        entries = _build_hooks()[event]
+        entries = built[event]
         bucket = hooks.setdefault(event, [])
         our_cmd: str = entries[0]["hooks"][0]["command"]
 
         existing = next(
-            (h for h in bucket
-             if any(_is_our_hook(c, script) for c in _hook_commands(h))),
+            (h for entry in bucket for h in _inner_hooks(entry)
+             if _is_our_hook(h["command"], script)),
             None,
         )
         if existing is None:
             bucket.extend(entries)
             added += 1
-        elif _is_broken_uv_command(_hook_command(existing)):
-            # Repair ONLY the known-broken shape. Matching on the whole command
-            # string (the old behaviour) treats a stale command as a different
-            # hook, so a re-run left it broken — how three projects ended up
-            # with dead bare-uv hooks. But rewriting *any* difference would
-            # instead destroy deliberate customisation (added env vars,
-            # wrappers, redirection), so we touch only commands that are
-            # actually broken. See _uv_hook_prefix().
-            existing["hooks"][0]["command"] = our_cmd
+        elif existing["command"] != our_cmd and (
+            _is_broken_uv_command(existing["command"])
+            or _is_former_command(existing["command"], script)
+        ):
+            # Repair ONLY what is known to be broken, or was written by an
+            # older version of this installer word for word. Matching on the
+            # whole command string (the original behaviour) treated a stale
+            # command as a different hook, so a re-run left it broken — how
+            # three projects ended up with dead bare-uv hooks. But rewriting
+            # *any* difference would instead destroy deliberate customisation
+            # (added env vars, wrappers, redirection). See _uv_hook_prefix().
+            existing["command"] = our_cmd
             repaired += 1
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-
     rel = path.relative_to(PROJECT_ROOT)
+    if added or repaired:
+        _write_json(path, data)
     if added:
         _ok(f"Added {added} hook(s) to {rel}")
     if repaired:
         _ok(f"Repaired {repaired} stale hook command(s) in {rel}")
     if not added and not repaired:
         _skip(f"Hooks already present in {rel}")
-    if not _find_uv():
-        _warn("uv not found on PATH — hooks will fail until uv is installed "
-              "or the hook commands are given an absolute uv path.")
 
 
 # ── Step 2: register MCP servers at User scope ───────────────────────────────
@@ -175,51 +214,32 @@ def merge_mcp_json() -> None:
         return
 
     slug = _project_slug(PROJECT_ROOT.name)
-    uv_exe = _find_uv()
-    if uv_exe is None:
-        _fail("Could not find `uv` on PATH — install uv (https://docs.astral.sh/uv/) and re-run.")
-        return
+    entries = {f"{slug}-{suffix}": _mcp_entry(script) for suffix, script in _MCP_SUFFIXES.items()}
 
-    mc_abs = str(HERE).replace("\\", "/")   # absolute path to .claude/memory-compiler
-    entries: dict[str, dict] = {
-        f"{slug}-{suffix}": {
-            "command": uv_exe,
-            "args": ["run", "--directory", mc_abs, "python", script],
-        }
-        for suffix, script in _MCP_SUFFIXES.items()
-    }
-
-    # Parse + mutate + atomic write: protects a Claude Code session that may
-    # be reading this file while we write.
-    try:
-        data = json.loads(claude_json.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        _fail(f"{claude_json} is not valid JSON — aborting to avoid corrupting user config.")
-        return
-
-    # Timestamped backup so a bad edit can always be rolled back.
-    backup = claude_json.with_suffix(
-        f".json.bak-install-{_timestamp()}"
-    )
-    backup.write_text(claude_json.read_text(encoding="utf-8"), encoding="utf-8")
-
+    data = _read_json_object(claude_json)
     servers = data.setdefault("mcpServers", {})
-    added, updated = 0, 0
+    if not isinstance(servers, dict):
+        _fail(f'"mcpServers" in {claude_json} is not an object. Nothing was changed in it.')
+        sys.exit(1)
+
+    added = updated = 0
     for key, config in entries.items():
-        if key in servers:
-            if servers[key] != config:
-                servers[key] = config
-                updated += 1
-        else:
+        current = servers.get(key)
+        if not isinstance(current, dict):
             servers[key] = config
             added += 1
+        elif {**current, **config} != current:
+            # Ours are command and args. An `env` (LINKED_PROJECTS, a model
+            # choice) or a timeout next to them is the user's, and stays.
+            servers[key] = {**current, **config}
+            updated += 1
 
-    tmp = tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", delete=False, dir=claude_json.parent, suffix=".tmp",
-    )
-    json.dump(data, tmp, indent=2)
-    tmp.flush(); os.fsync(tmp.fileno()); tmp.close()
-    os.replace(tmp.name, claude_json)
+    if added or updated:
+        # Timestamped backup so a bad edit can always be rolled back.
+        backup = claude_json.with_suffix(f".json.bak-install-{_timestamp()}")
+        shutil.copy2(claude_json, backup)
+        _write_json(claude_json, data)
+        _warn(f"Backup saved: {backup}")
 
     noun = ", ".join(entries.keys())
     if added and updated:
@@ -230,8 +250,6 @@ def merge_mcp_json() -> None:
         _ok(f"Updated {updated} server(s) in ~/.claude.json ({noun})")
     else:
         _skip(f"Servers already registered in ~/.claude.json ({noun})")
-
-    _warn(f"Backup saved: {backup}")
 
     # Warn about legacy configs that earlier installer versions wrote to.
     for legacy in (PROJECT_ROOT / ".mcp.json", CLAUDE_DIR / ".mcp.json"):
@@ -250,6 +268,25 @@ def merge_mcp_json() -> None:
                 f"Legacy MCP entries found in {legacy} ({', '.join(ours_in_legacy)}) — "
                 "the VS Code extension ignores this file. Safe to remove these entries."
             )
+
+
+def _venv_python() -> Path:
+    """The engine's own interpreter; ``uv run install.py`` has just created it."""
+    rel = "Scripts/python.exe" if platform.system() == "Windows" else "bin/python"
+    return HERE / ".venv" / rel
+
+
+def _mcp_entry(script: str) -> dict:
+    """How Claude Code starts one server: the venv's Python on the script.
+
+    Not through ``uv run``: that keeps a second process alive for as long as
+    the server lives (41 of them were counted on one machine), and re-checks
+    the environment on every start.
+    """
+    return {
+        "command": _venv_python().as_posix(),
+        "args": [(HERE / script).as_posix()],
+    }
 
 
 def _project_slug(name: str) -> str:
@@ -283,14 +320,6 @@ def _find_uv() -> str | None:
     return None
 
 
-def _to_bash_path(p: Path) -> str:
-    """``C:\\Users\\me\\Scripts`` → ``/c/Users/me/Scripts`` for Git Bash."""
-    posix = p.as_posix()
-    if len(posix) > 1 and posix[1] == ":":
-        return f"/{posix[0].lower()}{posix[2:]}"
-    return posix
-
-
 def _uv_hook_prefix() -> str:
     """Return a hook prefix using the project environment's Python directly.
 
@@ -302,16 +331,14 @@ def _uv_hook_prefix() -> str:
     accumulating knowledge with no visible error at all.
 
     That is not hypothetical: on 2026-07-26 three projects were found with all
-    four hooks dead this way. CarPro's last captured daily log was 2026-06-23
-    and eintollesfest's 2026-06-24 — roughly a month of lost capture each —
-    while JunkYardPro had never captured a single session. Re-running this
-    installer was itself the trigger, because it rewrote hand-patched commands
-    back to a bare ``uv``.
+    four hooks dead this way, two of them with about a month of lost capture.
+    Re-running this installer was itself the trigger, because it rewrote
+    hand-patched commands back to a bare ``uv``. So the command never needs uv.
 
-    So we never emit a bare ``uv``: prepend the resolved binary's own directory
-    to PATH, which is harmless when uv is already there and decisive when it is
-    not. ``unset VIRTUAL_ENV`` rides along because an activated project
-    virtualenv otherwise makes uv resolve the wrong environment.
+    ``$CLAUDE_PROJECT_DIR`` is set by Claude Code for every hook. A plain
+    relative path fails the same silent way once a session has moved into a
+    subfolder. ``unset VIRTUAL_ENV`` keeps an activated project virtualenv from
+    leaking into what the hook starts.
     """
     python_rel = (
         ".venv/Scripts/python.exe"
@@ -319,35 +346,37 @@ def _uv_hook_prefix() -> str:
         else ".venv/bin/python"
     )
     return (
-        "cd .claude/memory-compiler && unset VIRTUAL_ENV && "
+        'cd "${CLAUDE_PROJECT_DIR:-.}/.claude/memory-compiler" && unset VIRTUAL_ENV && '
         f'"{python_rel}"'
     )
 
 
-def _hook_commands(entry: object) -> list[str]:
-    """Every ``command`` string inside one settings.json hook entry.
+def _is_former_command(command: str, script: str) -> bool:
+    """True for a command exactly as 0.12 – 0.16 of this installer wrote it.
+
+    Works, but only from the project root, or by way of ``uv run``. One changed
+    character makes it the user's own, and none of our business.
+    """
+    prefix = r"cd \.claude/memory-compiler && unset VIRTUAL_ENV && "
+    python = r'(?:PATH="\$PATH:[^"]*" uv run python|"\.venv/(?:Scripts/python\.exe|bin/python)")'
+    return re.fullmatch(prefix + python + " " + re.escape(script), command) is not None
+
+
+def _inner_hooks(entry: object) -> list[dict]:
+    """The hook objects inside one settings.json entry that run a command.
 
     settings.json is user-editable and may hold shapes we did not write —
     ``{"hooks": []}``, non-dict members, or several inner hooks grouped under
     one entry with ours not first. Indexing ``[0]`` blindly raises IndexError
-    and aborts the install, and looking only at ``[0]`` would miss our own hook
-    in a grouped entry and append a duplicate. So: scan them all, defensively.
+    and aborts the install; looking only at ``[0]`` would miss our own hook in
+    a grouped entry and append a duplicate — or rewrite the neighbour's.
     """
     if not isinstance(entry, dict):
         return []
     inner = entry.get("hooks")
     if not isinstance(inner, list):
         return []
-    return [
-        h["command"] for h in inner
-        if isinstance(h, dict) and isinstance(h.get("command"), str)
-    ]
-
-
-def _hook_command(entry: object) -> str:
-    """First command in ``entry``, or "" — convenience for reporting."""
-    commands = _hook_commands(entry)
-    return commands[0] if commands else ""
+    return [h for h in inner if isinstance(h, dict) and isinstance(h.get("command"), str)]
 
 
 def _normalise(command: str) -> str:
@@ -424,13 +453,15 @@ _CLAUDE_MD_SENTINEL_END   = "<!-- memory-compiler-mcp-end -->"
 
 _CLAUDE_MD_MCP_BLOCK = """\
 <!-- memory-compiler-mcp-start -->
-### Code Intelligence MCP (`symfony-code-intel`)
+### Code Intelligence MCP (`@SLUG@-code-intel`)
 
-Exposes 8 tools for on-demand code structure queries — mtime-cached, never needs a rebuild. Tools appear in the session as `mcp__symfony-code-intel__<tool>`:
+On-demand code structure queries — mtime-cached, never needs a rebuild. Tools appear in the session as `mcp__@SLUG@-code-intel__<tool>`:
 
 | Tool | When to call it |
 |---|---|
+| `explore(target)` | **Start here.** One file path, route, class or method → its API, dependencies, routes, history and related articles in one call |
 | `get_codebase_overview()` | Start of any architecture discussion or when you need to orient in an unfamiliar area |
+| `get_file_api(path)` | Before reading a PHP/JS file in full — class and method signatures only |
 | `get_file_deps(path)` | Before editing a PHP/Twig/JS file — reveals what depends on it and what it depends on |
 | `get_route_map(prefix)` | When tracing how a URL maps to a controller, or finding which routes touch a service |
 | `get_template_graph(template)` | Before changing a Twig file — shows inheritance chain, all includes, and Stimulus bindings |
@@ -441,9 +472,9 @@ Exposes 8 tools for on-demand code structure queries — mtime-cached, never nee
 
 **Skip calling these** when you are making a trivial one-file change with no dependencies, or when the user has already confirmed the scope explicitly.
 
-### Knowledge Base MCP (`knowledge-compiler`)
+### Knowledge Base MCP (`@SLUG@-knowledge`)
 
-Two-tier retrieval — **search first, fetch only what you need**. Tools appear in the session as `mcp__knowledge-compiler__<tool>`:
+Two-tier retrieval — **search first, fetch only what you need**. Tools appear in the session as `mcp__@SLUG@-knowledge__<tool>`:
 
 | Tool | When to call it |
 |---|---|
@@ -469,6 +500,11 @@ The session-start hook injects a compact summary (file counts + top hotspots + a
 <!-- memory-compiler-mcp-end -->"""
 
 
+def _claude_md_block() -> str:
+    """The managed section, naming the servers as step 2 registers them."""
+    return _CLAUDE_MD_MCP_BLOCK.replace("@SLUG@", _project_slug(PROJECT_ROOT.name))
+
+
 def patch_claude_md() -> None:
     """Idempotently insert the MCP usage section into CLAUDE.md.
 
@@ -480,6 +516,8 @@ def patch_claude_md() -> None:
     """
     _h1("Patching CLAUDE.md with MCP usage instructions")
 
+    block = _claude_md_block()
+
     # Try .claude/CLAUDE.md first, then project root CLAUDE.md
     candidates = [CLAUDE_DIR / "CLAUDE.md", PROJECT_ROOT / "CLAUDE.md"]
     path = next((p for p in candidates if p.exists()), None)
@@ -490,19 +528,23 @@ def patch_claude_md() -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             "# CLAUDE.md\n\nThis file provides guidance to Claude Code when working with code in this repository.\n\n"
-            + _CLAUDE_MD_MCP_BLOCK + "\n",
+            + block + "\n",
             encoding="utf-8",
         )
         _ok(f"Created {path.relative_to(PROJECT_ROOT)}")
         return
 
+    eol = "\r\n" if b"\r\n" in path.read_bytes() else "\n"
     content = path.read_text(encoding="utf-8")
+    managed = _CLAUDE_MD_SENTINEL_START in content and _CLAUDE_MD_SENTINEL_END in content
+    if not managed and f"mcp__{_project_slug(PROJECT_ROOT.name)}-code-intel__" in content:
+        _skip(f"{path.relative_to(PROJECT_ROOT)} already describes the MCP tools in its own words")
+        return
 
     # Sentinel present — replace the bracketed region only if its content
     # has drifted from the current expected block. Re-runnable across engine
     # upgrades, so users get new tools listed without manual edits.
-    if _CLAUDE_MD_SENTINEL_START in content and _CLAUDE_MD_SENTINEL_END in content:
-        import re
+    if managed:
         sentinel_pattern = re.compile(
             re.escape(_CLAUDE_MD_SENTINEL_START)
             + r".*?"
@@ -510,23 +552,22 @@ def patch_claude_md() -> None:
             re.DOTALL,
         )
         existing_match = sentinel_pattern.search(content)
-        if existing_match and existing_match.group(0) == _CLAUDE_MD_MCP_BLOCK:
+        if existing_match and existing_match.group(0) == block:
             _skip(f"MCP block already up to date in {path.relative_to(PROJECT_ROOT)}")
             return
-        new_content = sentinel_pattern.sub(_CLAUDE_MD_MCP_BLOCK, content)
-        path.write_text(new_content, encoding="utf-8")
+        new_content = sentinel_pattern.sub(lambda _match: block, content)
+        path.write_text(new_content, encoding="utf-8", newline=eol)
         _ok(f"Updated MCP block in {path.relative_to(PROJECT_ROOT)}")
         return
 
     # Replace legacy heading block if it exists
-    import re
     legacy = re.compile(
         r"### Code Intelligence \(MCP\)\n.*?(?=\n## |\n### |\Z)",
         re.DOTALL,
     )
     if legacy.search(content):
-        new_content = legacy.sub(_CLAUDE_MD_MCP_BLOCK, content)
-        path.write_text(new_content, encoding="utf-8")
+        new_content = legacy.sub(lambda _match: block, content)
+        path.write_text(new_content, encoding="utf-8", newline=eol)
         _ok(f"Replaced legacy MCP section in {path.relative_to(PROJECT_ROOT)}")
         return
 
@@ -536,14 +577,14 @@ def patch_claude_md() -> None:
     if insert_marker in content:
         new_content = content.replace(
             insert_marker,
-            "\n" + _CLAUDE_MD_MCP_BLOCK + "\n" + insert_marker,
+            "\n" + block + "\n" + insert_marker,
             1,
         )
     else:
         separator = "\n" if content.endswith("\n") else "\n\n"
-        new_content = content + separator + _CLAUDE_MD_MCP_BLOCK + "\n"
+        new_content = content + separator + block + "\n"
 
-    path.write_text(new_content, encoding="utf-8")
+    path.write_text(new_content, encoding="utf-8", newline=eol)
     _ok(f"Inserted MCP block into {path.relative_to(PROJECT_ROOT)}")
 
 
@@ -581,7 +622,7 @@ def _claude_memory_slug(project_root: Path) -> str:
     posix = project_root.as_posix()
     if len(posix) >= 2 and posix[1] == ":":
         posix = posix[0].lower() + posix[1:]
-    return re.sub(r"[^a-zA-Z0-9]", "-", posix).strip("-")
+    return re.sub(r"[^a-zA-Z0-9]", "-", posix)
 
 
 def _find_existing_memory_dir(project_root: Path) -> Path | None:
@@ -602,7 +643,8 @@ def _find_existing_memory_dir(project_root: Path) -> Path | None:
     if not name_suffix:
         return None
     for candidate in projects_dir.iterdir():
-        if candidate.is_dir() and candidate.name.endswith(name_suffix):
+        # A whole path segment: "Tutor" must not pick up "…-AiTutor".
+        if candidate.is_dir() and f"-{candidate.name}".endswith(f"-{name_suffix}"):
             return candidate / "memory"
     return None
 
@@ -791,6 +833,14 @@ def _run_codebase_index_step(uv_prefix: list[str]) -> None:
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Set up the context engine for this project.")
+    parser.add_argument(
+        "--config-only",
+        action="store_true",
+        help="Only register hooks, MCP servers and the CLAUDE.md section, then stop.",
+    )
+    args = parser.parse_args()
+
     print("\033[1m")
     print("╔════════════════════════════════════════════════╗")
     print("║   Claude Context Engine — Symfony Edition      ║")
@@ -803,6 +853,10 @@ def main() -> None:
     merge_settings_json()
     merge_mcp_json()
     patch_claude_md()
+    if args.config_only:
+        print("\n\033[1;32m✅  Registrations are up to date.\033[0m")
+        print("Restart Claude Code to use them.\n")
+        return
     copy_sources_yaml()
     setup_memory_symlink()
     run_ingest_and_reindex()
@@ -814,7 +868,7 @@ def main() -> None:
     print("       uv run --directory .claude/memory-compiler python scripts/ingest.py")
     print("  3. Start the knowledge dashboard:")
     print("       uv run --directory .claude/memory-compiler python scripts/viewer.py")
-    print("       → http://127.0.0.1:37778")
+    print("       → http://127.0.0.1:9000")
     print("  4. Open Claude Code — hooks fire automatically on next session\n")
 
 

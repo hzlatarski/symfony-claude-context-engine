@@ -9,7 +9,7 @@ This document describes the retrieval pipeline, the four-store data model, and h
 | **Session evidence** | `knowledge/daily/*.md`, `knowledge/daily/transcripts/*.jsonl` | Readable lossy summaries plus byte-for-byte raw Claude transcripts | `flush.py` and transcript hooks |
 | **Concept articles (curated)** | `knowledge/concepts/*.md`, `knowledge/connections/*.md`, `knowledge/qa/*.md` | LLM-compiled Truth + Timeline articles with source anchors | `compile.py`, `ingest.py` |
 | **Compiled truth (excerpt)** | `knowledge/compiled-truth.md` | Priority-scored top-N articles, always injected into sessions | `compile_truth.py` (pure Python, zero cost) |
-| **Vector index** | `knowledge/chroma/active/` | ChromaDB: `articles`, `daily_chunks`, and `codebase` collections | staged replacements called from compile / ingest / flush / reindex |
+| **Vector index** | `knowledge/chroma/active/` | ChromaDB: `articles_gemma2_q4`, `daily_chunks_v2`, and `codebase` collections | staged replacements called from compile / ingest / flush / reindex |
 
 ## Retrieval Routing
 
@@ -26,7 +26,7 @@ When Claude Code needs information, it has three escalating paths:
 
 Claude picks these when Level 0 doesn't answer the question.
 
-**Knowledge surface (`knowledge-compiler` server):**
+**Knowledge surface (`<project>-knowledge` server):**
 
 - `search_knowledge(query, type, min_confidence, zone, include_quarantined)` — semantic search over curated articles
 - `search_raw_daily(query, date_from, date_to)` — literal-first plus semantic search over daily and raw-transcript chunks
@@ -34,7 +34,7 @@ Claude picks these when Level 0 doesn't answer the question.
 - `get_article(slug)` — fetch full article by slug
 - `list_contradictions()` — current quarantine list
 
-**Code surface (`symfony-code-intel` server):**
+**Code surface (`<project>-code-intel` server):**
 
 - `get_codebase_overview()`
 - `get_file_deps(path)`
@@ -52,7 +52,7 @@ If no tool exists for what Claude needs, it falls back to the agent's built-in `
 Knowledge retrieval and code structure are philosophically different:
 
 - **Knowledge** is eventually-consistent, compiler-LLM-written, confidence-scored, and has drift concerns.
-- **Code** is the ground truth, parsed from the filesystem at query time, with mtime-based cache invalidation.
+- **Code** is the ground truth, parsed from the filesystem at query time, with a parse memo per file that lasts until the file changes.
 
 Mixing them forces one cache strategy onto both, and one failure mode (e.g. a bad LLM compile) onto queries that should never fail. Keeping them separate means the code-intel server stays rock-solid even if the knowledge pipeline has a bad day.
 
@@ -76,8 +76,8 @@ The two collections are split because the datasets have wildly different durabil
 
 ## Embedding
 
-- **Model:** `all-MiniLM-L6-v2` via ONNX runtime — fully local, ~90 MB one-time download on first instantiation. Zero API cost, zero network dependency after the first run.
-- **Vector dimension:** 384
+- **Models:** EmbeddingGemma 2 (q4 ONNX) for articles, `all-MiniLM-L6-v2` for daily chunks and code. Fully local, downloaded once, zero API cost.
+- **Vector dimension:** 768 for articles, 384 for daily chunks and code
 - **Distance metric:** cosine (set via `hnsw:space: "cosine"` on collection creation)
 - **Chunking:** markdown-native via `chunk_daily.py`. Splits on `##` + `###` headings; empty sections (header only) are dropped; duplicate titles inside one file get a numeric suffix.
 
@@ -87,7 +87,7 @@ The two collections are split because the datasets have wildly different durabil
 - Article, daily/transcript, and codebase replacement stages a complete content-versioned generation before deleting stale chunks. Promotion is idempotent even when old and new IDs overlap, and a failed replacement retains the last complete searchable generation.
 - Full reindex reconciles stored sources against disk, removing hashes and chunks for deleted or emptied files.
 - `reindex_articles` / `reindex_daily` wrap their loops in `try/finally` so a mid-run failure persists the hash cache for everything embedded up to that point, preventing drift between Chroma and the cache.
-- Curated-vector refresh failures remain recoverable through `reindex.py`. Raw transcript archive/index failure is stricter: it blocks cursor advancement so source information can never be marked consumed before it is durable and searchable.
+- Curated-vector refresh failures remain recoverable through `reindex.py`. For a session transcript, archiving comes first and blocks everything after it. The summary and the indexing are then independent: a job whose indexing failed stays queued for the indexing alone, so it is neither lost nor summarized twice.
 
 ## Compile-Time Flow
 

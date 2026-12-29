@@ -2,7 +2,7 @@
 
 All tests inject a fake enhance_fn and no_speech_cls so no real LLM or audio
 API is invoked. The focus is on correct pill state transitions, history
-recording, inject calls, event clearing, and logging.
+recording, inject calls, cancelling, and logging.
 """
 from __future__ import annotations
 
@@ -35,15 +35,13 @@ def _call(
 ):
     """Helper: run _run_enhance_task with fully-mocked dependencies."""
     cancel_event = threading.Event()
-    start_event = threading.Event()
-    stop_event = threading.Event()
-    start_event.set()
     if cancel:
         cancel_event.set()
 
     pill_ref = [pill if pill is not None else MagicMock()]
     inject_fn = MagicMock()
     history = MagicMock()
+    on_finished = MagicMock()
 
     _run_enhance_task(
         b"audio",
@@ -51,15 +49,14 @@ def _call(
         language=language,
         history=history,
         cancel_event=cancel_event,
-        start_record_event=start_event,
-        stop_record_event=stop_event,
+        on_finished=on_finished,
         pill_ref=pill_ref,
         settings={},
         inject_fn=inject_fn,
         enhance_fn=enhance_fn,
         no_speech_cls=_NoSpeech,
     )
-    return history, inject_fn, pill_ref[0], cancel_event, start_event, stop_event
+    return history, inject_fn, pill_ref[0], on_finished
 
 
 # --- success path ---
@@ -122,30 +119,31 @@ def test_generic_exception_logs_full_traceback():
     assert "enhance pipeline failed" in mock_logger.exception.call_args[0][0]
 
 
-# --- events always cleared (finally block) ---
+# --- the tray icon returns to idle whatever happened ---
 
-def test_events_cleared_on_success():
-    enhance = MagicMock(return_value=_FakeResult())
-    *_, cancel_ev, start_ev, stop_ev = _call(enhance)
-    assert not cancel_ev.is_set()
-    assert not start_ev.is_set()
-    assert not stop_ev.is_set()
-
-
-def test_events_cleared_on_no_speech():
-    enhance = MagicMock(side_effect=_NoSpeech())
-    *_, cancel_ev, start_ev, stop_ev = _call(enhance)
-    assert not cancel_ev.is_set()
-    assert not start_ev.is_set()
-    assert not stop_ev.is_set()
+@pytest.mark.parametrize("outcome", [
+    {"return_value": _FakeResult()},
+    {"side_effect": _NoSpeech()},
+    {"side_effect": RuntimeError("boom")},
+])
+def test_finished_is_always_reported(outcome):
+    *_, on_finished = _call(MagicMock(**outcome))
+    on_finished.assert_called_once_with()
 
 
-def test_events_cleared_on_error():
-    enhance = MagicMock(side_effect=RuntimeError("boom"))
-    *_, cancel_ev, start_ev, stop_ev = _call(enhance)
-    assert not cancel_ev.is_set()
-    assert not start_ev.is_set()
-    assert not stop_ev.is_set()
+def test_cancelling_while_it_runs_prevents_the_paste():
+    cancel = threading.Event()
+    inject_fn = MagicMock()
+
+    def enhance(**_kwargs):
+        cancel.set()  # the user presses Cancel while the model is thinking
+        return _FakeResult()
+
+    _run_enhance_task(
+        b"audio", mode="rewrite", language="auto", history=MagicMock(), cancel_event=cancel,
+        pill_ref=[None], settings={}, inject_fn=inject_fn, enhance_fn=enhance, no_speech_cls=_NoSpeech,
+    )
+    inject_fn.assert_not_called()
 
 
 # --- None pill guard ---
@@ -159,8 +157,6 @@ def test_no_pill_does_not_raise_on_error():
         language="auto",
         history=MagicMock(),
         cancel_event=threading.Event(),
-        start_record_event=threading.Event(),
-        stop_record_event=threading.Event(),
         pill_ref=[None],
         settings={},
         inject_fn=MagicMock(),
@@ -177,8 +173,6 @@ def test_no_pill_does_not_raise_on_no_speech():
         language="auto",
         history=MagicMock(),
         cancel_event=threading.Event(),
-        start_record_event=threading.Event(),
-        stop_record_event=threading.Event(),
         pill_ref=[None],
         settings={},
         inject_fn=MagicMock(),
@@ -195,8 +189,6 @@ def test_no_pill_does_not_raise_on_success():
         language="auto",
         history=MagicMock(),
         cancel_event=threading.Event(),
-        start_record_event=threading.Event(),
-        stop_record_event=threading.Event(),
         pill_ref=[None],
         settings={},
         inject_fn=MagicMock(),

@@ -681,3 +681,48 @@ class TestReadPathNeverCreates:
         assert "articles_gemma2_q4" not in names
         assert sum("reindex.py --articles-only" in r.getMessage() for r in caplog.records) == 1
         assert fresh_store.stats()["articles"] == 0
+
+
+class TestQuarantineAfterTheQuery:
+    """Chroma's own metadata filter took 0.5-1.1 s, so quarantined hits are
+    dropped afterwards, and the slow filter is the fallback only."""
+
+    class _Collection:
+        """Nearest first; every id starting with ``q`` is quarantined."""
+
+        def __init__(self, ids):
+            self.rows = [(i, {"quarantined": i.startswith("q")}) for i in ids]
+            self.wheres = []
+
+        def query(self, query_texts, n_results, where):
+            self.wheres.append(where)
+            filtered = "quarantined" in str(where)
+            rows = [r for r in self.rows if not (filtered and r[1]["quarantined"])][:n_results]
+            return {
+                "ids": [[i for i, _ in rows]],
+                "documents": [["text"] * len(rows)],
+                "metadatas": [[m for _, m in rows]],
+                "distances": [[0.1] * len(rows)],
+            }
+
+    def _search(self, ids, limit, **kwargs):
+        import vector_store
+
+        collection = self._Collection(ids)
+        hits = vector_store.query_article_collection(
+            collection, "x", limit, [], kwargs.get("include_quarantined", False),
+        )
+        return [hit["id"] for hit in hits], len(collection.wheres)
+
+    def test_a_few_quarantined_hits_cost_no_second_query(self):
+        assert self._search(["q1", "a", "q2", "b", "c", "d"], 3) == (["a", "b", "c"], 1)
+
+    def test_a_small_store_is_not_asked_twice(self):
+        assert self._search(["q1", "a"], 3) == (["a"], 1)
+
+    def test_many_quarantined_hits_fall_back_to_the_exact_filter(self):
+        ids = [f"q{i}" for i in range(40)] + ["a", "b", "c"]
+        assert self._search(ids, 3) == (["a", "b", "c"], 2)
+
+    def test_quarantined_hits_are_kept_on_request(self):
+        assert self._search(["q1", "a"], 2, include_quarantined=True) == (["q1", "a"], 1)

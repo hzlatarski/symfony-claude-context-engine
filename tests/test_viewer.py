@@ -140,7 +140,7 @@ def client(seeded_kb):
     """Return a TestClient bound to a fresh app reading from seeded_kb."""
     import viewer
     app = viewer.create_app(knowledge_dir=seeded_kb)
-    return TestClient(app)
+    return TestClient(app, base_url="http://127.0.0.1:9000")
 
 
 class TestLoaders:
@@ -447,7 +447,75 @@ class TestBootAppFactory:
         monkeypatch.setattr(viewer, "_chroma_stats", lambda: {"articles": 0, "daily_chunks": 0})
 
         app = viewer.create_app(knowledge_dir=kb)
-        client = TestClient(app)
+        client = TestClient(app, base_url="http://127.0.0.1:9000")
         resp = client.get("/")
         assert resp.status_code == 200
         assert "Overview" in resp.text
+
+
+class TestArticleList:
+    def test_the_filter_form_may_leave_confidence_empty(self, client):
+        resp = client.get("/articles?type=&min_confidence=&quarantine=hide&q=")
+        assert resp.status_code == 200
+        assert "Stimulus Naming" in resp.text
+
+    @pytest.mark.parametrize("value", ["2", "-0.1", "nan", "high"])
+    def test_a_senseless_confidence_is_refused(self, client, value):
+        assert client.get("/articles", params={"min_confidence": value}).status_code == 422
+
+    def test_quarantine_comes_from_the_contradictions_file(self, client, seeded_kb):
+        """The compiler records it there and leaves the article untouched."""
+        (seeded_kb / "contradictions.json").write_text(
+            '{"quarantined": ["concepts/stimulus-naming"]}', encoding="utf-8",
+        )
+        assert "Stimulus Naming" not in client.get("/articles").text
+        assert "Stimulus Naming" in client.get("/articles?quarantine=only").text
+        (seeded_kb / "contradictions.json").write_text('{"quarantined": []}', encoding="utf-8")
+        assert "Stimulus Naming" in client.get("/articles").text
+
+    def test_an_edited_article_is_read_again(self, client, seeded_kb):
+        client.get("/articles")
+        path = seeded_kb / "concepts" / "stimulus-naming.md"
+        path.write_text(path.read_text(encoding="utf-8").replace("Stimulus Naming", "Renamed Rules"), encoding="utf-8")
+        assert "Renamed Rules" in client.get("/articles").text
+
+    def test_a_long_list_is_split_and_keeps_its_filter(self, client, seeded_kb, monkeypatch):
+        import viewer
+
+        monkeypatch.setattr(viewer, "ARTICLES_PER_PAGE", 2)
+        first = client.get("/articles?q=e").text
+        assert "page 1 of 2" in first
+        assert "q=e&amp;page=2" in first
+        second = client.get("/articles?q=e&page=2").text
+        assert "← previous" in second and "next →" not in second
+        assert "page 2 of 2" in client.get("/articles?q=e&page=99").text
+
+
+class TestForeignRequests:
+    """Other web sites in the same browser can reach a localhost port."""
+
+    @pytest.mark.parametrize("host", ["evil.example", "evil.example:9000", "127.0.0.1.evil.example", "", "[bad"])
+    def test_an_unknown_host_reads_nothing(self, client, host):
+        resp = client.get("/daily/2026-04-14", headers={"host": host})
+        assert resp.status_code == 403
+        assert "Worked on X" not in resp.text
+
+    @pytest.mark.parametrize("host", ["localhost:9000", "127.0.0.1:9000", "[::1]:9000"])
+    def test_local_names_work(self, client, host):
+        assert client.get("/", headers={"host": host}).status_code == 200
+
+    @pytest.mark.parametrize("headers", [
+        {"origin": "https://evil.example"},
+        {"origin": "null"},
+        {"origin": "http://127.0.0.1:8000"},
+        {"sec-fetch-site": "cross-site"},
+    ])
+    def test_another_site_cannot_start_a_model_run(self, client, headers, monkeypatch):
+        import whisper.orchestrator
+
+        monkeypatch.setattr(
+            whisper.orchestrator, "enhance_from_transcript",
+            lambda *_a, **_k: pytest.fail("the request was executed"),
+        )
+        body = {"transcript": "hi", "mode": "rewrite"}
+        assert client.post("/api/whisper/re-enhance", json=body, headers=headers).status_code == 403

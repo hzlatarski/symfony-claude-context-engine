@@ -48,9 +48,8 @@ def test_legacy_sibling_is_queried_with_minilm(tmp_path, fresh_chroma):
         ids=["concepts/x::observed"], documents=["stimulus naming rules"],
         metadatas=[{"slug": "concepts/x", "quarantined": False}],
     )
-    coll = linked_search._linked_articles_collection(client)
-    assert coll.name == "articles"
-    assert coll.query(query_texts=["stimulus"], n_results=1)["ids"] == [["concepts/x::observed"]]
+    hits = linked_search._query_linked(client, "stimulus", 1, [], include_quarantined=False)
+    assert [hit["id"] for hit in hits] == ["concepts/x::observed"]
 
 
 def test_migrated_sibling_is_queried_with_gemma(tmp_path, fresh_chroma):
@@ -64,16 +63,15 @@ def test_migrated_sibling_is_queried_with_gemma(tmp_path, fresh_chroma):
         embedding_function=embedder.GemmaChromaEmbeddingFunction(),
     ).add(ids=["concepts/y::observed"], documents=["bridge session lock"],
           metadatas=[{"slug": "concepts/y", "quarantined": False}])
-    coll = linked_search._linked_articles_collection(client)
-    assert coll.name == "articles_gemma2_q4"
-    assert coll.query(query_texts=["session lock"], n_results=1)["ids"] == [["concepts/y::observed"]]
+    hits = linked_search._query_linked(client, "session lock", 1, [], include_quarantined=False)
+    assert [hit["id"] for hit in hits] == ["concepts/y::observed"]
 
 
 def test_empty_sibling_is_skipped_and_left_untouched(tmp_path, fresh_chroma):
     import linked_search
 
     _, client = _sibling(tmp_path, "empty")
-    assert linked_search._linked_articles_collection(client) is None
+    assert linked_search._query_linked(client, "anything", 1, [], include_quarantined=True) == []
     assert client.list_collections() == []
 
 
@@ -105,10 +103,10 @@ def test_minilm_rollback_queries_the_legacy_collection(tmp_path, fresh_chroma, m
         "articles_gemma2_q4", metadata={"hnsw:space": "cosine"},
         embedding_function=embedder.GemmaChromaEmbeddingFunction(),
     ).add(ids=["gemma::observed"], documents=["stimulus naming rules"])
-    monkeypatch.setenv("MC_EMBEDDER", "minilm")
-    assert linked_search._linked_articles_collection(client).name == "articles"
-    monkeypatch.setenv("MC_EMBEDDER", "gemma2-q4")
-    assert linked_search._linked_articles_collection(client).name == "articles_gemma2_q4"
+    for setting, expected in (("minilm", "legacy::observed"), ("gemma2-q4", "gemma::observed")):
+        monkeypatch.setenv("MC_EMBEDDER", setting)
+        hits = linked_search._query_linked(client, "stimulus", 1, [], include_quarantined=True)
+        assert [hit["id"] for hit in hits] == [expected]
 
 
 def test_empty_gemma_collection_falls_back_to_legacy(tmp_path, fresh_chroma, monkeypatch):
