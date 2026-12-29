@@ -273,7 +273,7 @@ class TestVectorStoreBasics:
         monkeypatch.setattr(
             vector_store,
             "replace_chunks_for_source",
-            lambda source, chunks: replacements.append((source, chunks)),
+            lambda source, chunks, force=False: replacements.append((source, chunks)),
         )
         monkeypatch.setattr(
             vector_store,
@@ -521,6 +521,20 @@ class TestVectorStoreBasics:
         assert embedded == []
         found = store.search_daily_exact("staged text")
         assert [hit["metadata"]["source_file"] for hit in found] == [source]
+
+    def test_forced_replacement_embeds_stored_chunks_again(self, store, monkeypatch):
+        """reindex.py --all must rebuild vectors even when every ID is stored."""
+        source = "daily/transcripts/s1.jsonl"
+        chunks = self._chunks(source, "first message", "second message")
+        store.replace_chunks_for_source(source, chunks)
+        embedded = self._record_embedded(store, monkeypatch)
+
+        store.replace_chunks_for_source(source, chunks, force=True)
+
+        assert embedded == ["first message", "second message"]
+        for text in embedded:
+            found = store.search_daily_exact(text)
+            assert [hit["metadata"]["source_file"] for hit in found] == [source]
 
     def test_replacing_with_no_chunks_removes_the_source(self, store):
         source = "daily/transcripts/s1.jsonl"

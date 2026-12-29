@@ -646,8 +646,10 @@ def embed_article_file(
     return any(text.strip() for text in zone_documents.values())
 
 
-def embed_daily_file(daily_path: Path) -> int:
-    """Re-chunk and re-embed one daily log. Returns number of chunks embedded.
+def embed_daily_file(daily_path: Path, force: bool = False) -> int:
+    """Re-chunk one daily log and embed its new chunks. Returns its chunk count.
+
+    ``force`` embeds the stored chunks again too.
 
     Requires ``scripts/chunk_daily.py`` (Task 5 of the steal-list plan).
     Raises ``ModuleNotFoundError(name='chunk_daily')`` if called before
@@ -676,7 +678,7 @@ def embed_daily_file(daily_path: Path) -> int:
             "text": chunk.text,
             "metadata": {"section": chunk.section, "date": date_str},
         })
-    replace_chunks_for_source(rel, chunks)
+    replace_chunks_for_source(rel, chunks, force=force)
     return len(chunks)
 
 

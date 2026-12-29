@@ -356,8 +356,11 @@ def record_text(line: str) -> tuple[str, str] | None:
     return (role, text) if text else None
 
 
-def embed_transcript_file(transcript_path: Path) -> int:
-    """Index the messages of a JSONL transcript as plain text (see ``record_text``)."""
+def embed_transcript_file(transcript_path: Path, force: bool = False) -> int:
+    """Index the messages of a JSONL transcript as plain text (see ``record_text``).
+
+    Chunks that are already stored are not embedded again unless ``force`` is set.
+    """
     from vector_store import replace_chunks_for_source
 
     index_lock = FileLock(str(transcript_path.with_suffix(".jsonl.index.lock")))
@@ -410,5 +413,5 @@ def embed_transcript_file(transcript_path: Path) -> int:
                         "session_id": transcript_path.stem,
                     },
                 })
-        replace_chunks_for_source(rel, chunks)
+        replace_chunks_for_source(rel, chunks, force=force)
         return len(chunks)

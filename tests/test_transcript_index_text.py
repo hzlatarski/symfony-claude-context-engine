@@ -70,7 +70,7 @@ def test_embed_indexes_only_message_text(tmp_path, monkeypatch) -> None:
 
     captured: dict = {}
     fake_store = types.SimpleNamespace(
-        replace_chunks_for_source=lambda source, chunks: captured.update(source=source, chunks=chunks),
+        replace_chunks_for_source=lambda source, chunks, force=False: captured.update(source=source, chunks=chunks),
     )
     monkeypatch.setitem(sys.modules, "vector_store", fake_store)
     monkeypatch.setattr(transcript, "KNOWLEDGE_DIR", tmp_path)

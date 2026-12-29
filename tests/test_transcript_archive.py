@@ -99,7 +99,7 @@ def test_embed_transcript_indexes_text_tool_inputs_and_tool_results(tmp_path, mo
     monkeypatch.setattr(
         vector_store,
         "replace_chunks_for_source",
-        lambda source_file, chunks: indexed.extend(chunks),
+        lambda source_file, chunks, force=False: indexed.extend(chunks),
     )
 
     count = transcript.embed_transcript_file(source)
@@ -146,7 +146,7 @@ def test_embed_transcript_dates_each_record_from_its_own_timestamp(
     monkeypatch.setattr(
         vector_store,
         "replace_chunks_for_source",
-        lambda source_file, chunks: indexed.extend(chunks),
+        lambda source_file, chunks, force=False: indexed.extend(chunks),
     )
 
     transcript.embed_transcript_file(source)
@@ -183,7 +183,7 @@ def test_long_url_is_indexed_whole_even_when_it_crosses_chunk_boundary(
     monkeypatch.setattr(
         vector_store,
         "replace_chunks_for_source",
-        lambda source_file, chunks: indexed.extend(chunks),
+        lambda source_file, chunks, force=False: indexed.extend(chunks),
     )
 
     transcript.embed_transcript_file(source)
@@ -213,7 +213,7 @@ def test_exact_reference_documents_are_deduplicated_per_session(tmp_path, monkey
     monkeypatch.setattr(
         vector_store,
         "replace_chunks_for_source",
-        lambda source_file, chunks: indexed.extend(chunks),
+        lambda source_file, chunks, force=False: indexed.extend(chunks),
     )
 
     transcript.embed_transcript_file(source)

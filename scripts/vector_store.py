@@ -364,6 +364,7 @@ def _delete_chunk_ids(chunk_ids: set[str]) -> None:
 def replace_chunks_for_source(
     source_file: str,
     chunks: list[dict[str, Any]],
+    force: bool = False,
 ) -> None:
     """Loss-safely replace every indexed chunk belonging to one source file.
 
@@ -376,6 +377,9 @@ def replace_chunks_for_source(
     Embedding everything again made each flush of a long session cost minutes of
     full CPU: on 2026-12-29 one unchanged session of 11,381 chunks was embedded
     again on every SessionEnd.
+
+    ``force`` embeds every chunk again, for ``reindex.py --all``: a stored ID does
+    not prove that its vector is still healthy.
     """
     prepared = _version_prepared_chunks(_prepare_chunks(chunks))
     wanted = {chunk_id for chunk_id, _text, _metadata in prepared}
@@ -384,15 +388,16 @@ def replace_chunks_for_source(
         live = _chunk_ids_for_source(source_file)
         # Left behind by an interrupted replacement; already embedded.
         pending = _chunk_ids_for_source(pending_source)
+        reusable = set() if force else live | pending
         staged = [
             (chunk_id, text, {**metadata, "source_file": pending_source})
             for chunk_id, text, metadata in prepared
-            if chunk_id not in live and chunk_id not in pending
+            if chunk_id not in reusable
         ]
         if staged:
             _upsert_prepared_chunks(staged)
         _delete_chunk_ids(live - wanted)
-        promoted = [item for item in prepared if item[0] not in live]
+        promoted = [item for item in prepared if force or item[0] not in live]
         if promoted:
             _update_prepared_metadata(promoted)
         _delete_chunk_ids(pending - wanted)

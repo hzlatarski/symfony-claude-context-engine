@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 
 def test_nonzero_claude_exit_with_stdout_is_flush_error(monkeypatch) -> None:
     import flush
@@ -409,27 +411,22 @@ def test_flush_call_loads_no_mcp_servers_and_closes_the_context(monkeypatch) -> 
     assert seen["prompt"].index("the session") < seen["prompt"].index("Do NOT continue")
 
 
-def test_flush_worker_runs_below_normal_priority() -> None:
-    """Background indexing must give way to the user's own work."""
-    import subprocess
-    import sys
-    from pathlib import Path
-
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows priority classes")
+def test_only_the_embedding_runs_at_below_normal_priority() -> None:
+    """The claude summary child inherits the priority and has a deadline."""
     scripts = Path(__file__).resolve().parent.parent / "scripts"
     code = (
-        "import os, sys; sys.path.insert(0, sys.argv[1]); import flush\n"
-        "flush._lower_process_priority()\n"
-        "if sys.platform == 'win32':\n"
-        "    import ctypes\n"
-        "    k = ctypes.windll.kernel32\n"
-        "    k.GetCurrentProcess.restype = ctypes.c_void_p\n"
-        "    k.GetPriorityClass.argtypes = [ctypes.c_void_p]\n"
-        "    print(k.GetPriorityClass(k.GetCurrentProcess()) in (0x4000, 0x40))\n"
-        "else:\n"
-        "    print(os.nice(0) >= 10)\n"
+        "import ctypes, sys; sys.path.insert(0, sys.argv[1]); import flush\n"
+        "k = ctypes.windll.kernel32\n"
+        "k.GetCurrentProcess.restype = ctypes.c_void_p\n"
+        "k.GetPriorityClass.argtypes = [ctypes.c_void_p]\n"
+        "now = lambda: hex(k.GetPriorityClass(k.GetCurrentProcess()))\n"
+        "with flush._background_priority():\n"
+        "    inside = now()\n"
+        "print(inside, now())\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", code, str(scripts)],
         capture_output=True, text=True, timeout=60,
     )
-    assert result.stdout.strip() == "True", result.stderr
+    assert result.stdout.split() == ["0x4000", "0x20"], result.stderr
