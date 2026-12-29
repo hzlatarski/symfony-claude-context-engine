@@ -4,6 +4,17 @@ All notable changes to the Claude Context Engine — Symfony Edition are tracked
 
 The version recorded in `VERSION` at the repo root is the source of truth. The `check_update.py` helper compares it against `https://raw.githubusercontent.com/hzlatarski/symfony-claude-context-engine/main/VERSION` to surface upgrade prompts.
 
+## [0.16.1] — 2026-12-29
+
+### Fixed
+
+- **Every flush embedded the whole session again.** `replace_chunks_for_source` now embeds only chunks that are not stored yet; chunk IDs are content hashes. On an unchanged session of 11,381 chunks a flush took 5 to 23 minutes of full CPU, now about 2 seconds. No reindex is needed.
+
+### Changed
+
+- The transcript embedding runs at below-normal priority on Windows, so other programs go first.
+- `reindex.py --all` still embeds everything again (new `force` option).
+
 ## [0.16.0] — 2026-10-28
 
 Session capture had silently stopped in most projects. This release fixes the code causes found while repairing them and makes the daily index ~10x smaller.
