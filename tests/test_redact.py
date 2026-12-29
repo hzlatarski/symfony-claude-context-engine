@@ -168,3 +168,96 @@ class TestRedactSecrets:
             started = time.perf_counter()
             redact_secrets(word * (60_000 // len(word)))
             assert time.perf_counter() - started < 5, word  # was minutes
+
+
+class TestLinksThatAreTheCredential:
+    @pytest.mark.parametrize("before, secret, after", [
+        ("https://b.s3.amazonaws.com/k?X-Amz-Date=1&X-Amz-Signature=", "fe5f80f77d5fa3be", "&x=1"),
+        ("https://storage.googleapis.com/b/o?X-Goog-Signature=", "abcdef0123456789", ""),
+        ("https://a.blob.core.windows.net/c/b?sv=2024&sig=", "abcDEF123%2Bxyz%3D", "&se=2026"),
+        ("https://d.cloudfront.net/x?Expires=1&Signature=", "abcDEF123~xyz-__", "&Key-Pair-Id=K1"),
+        (r"https://d.cloudfront.net/x?Expires=1\u0026Signature=", "abcDEF123~xyz-__", r"\u0026a=1"),
+        ("https://hooks.slack.com/" "services/", "T0000/B0000/notarealtoken", " done"),
+        ("https://discord.com/api/" "webhooks/", "12345/not-a-real_token", ""),
+        ("https://example.webhook.office.com/", "webhookb2/not-a-real@token/x", '"}'),
+        ("https://api.telegram.org/bot", "12345:not-a-real-token/sendMessage", " -d x"),
+    ])
+    def test_the_secret_part_goes_and_the_rest_stays(self, before, secret, after):
+        assert redact_secrets(before + secret + after) == before + REDACTED + after
+
+    @pytest.mark.parametrize("text", [
+        "sig = inspect.signature(handler)",
+        "the method signature: load(int $id, string $name)",
+        "https://example.com/list?design=marketing-2026&page=2",
+        "https://api.slack.com/messaging/webhooks",
+        "https://discord.com/developers/docs/resources/webhook",
+    ])
+    def test_ordinary_text_and_links_stay(self, text):
+        assert redact_secrets(text) == text
+
+    def test_a_long_link_takes_no_time(self):
+        start = time.perf_counter()
+        redact_secrets("https://a.b/?" + "&sig" * 25_000 + "?" * 25_000 + "a-." * 25_000)
+        assert time.perf_counter() - start < 2
+
+
+class TestValuesThatWereCutShort:
+    @pytest.mark.parametrize("before, secret, after", [
+        ("password: ", "Xy&zLong123", ""),
+        ("password: ", "hunter2;tail", " next"),
+        ("DB_PASSWORD=", "Xy&zLong123", "\nAPP_ENV=dev"),
+        ("DB_PASSWORD=", "ab;cdEF&gh1", ""),
+        ("https://x.y/?access_token=", "abcd1234", "&page=2"),
+        ("API_TOKEN=", "abcd1234", " && ls"),
+        ("API_TOKEN=", "abcd1234", "; ls"),
+    ])
+    def test_a_separator_inside_the_value_does_not_end_it(self, before, secret, after):
+        assert redact_secrets(before + secret + after) == before + REDACTED + after
+
+    @pytest.mark.parametrize("before, secret, after", [
+        ("- **Password:** ", "hunter2-abc", " (staging)"),
+        ("- **Password**: ", "hunter2-abc", ""),
+        ("- `DB_PASSWORD`: ", "hunter2-abc", ""),
+        ("- `DB_PASSWORD` = ", "`hunter2-abc`", ""),
+        ("- _API key:_ ", "abcd1234", ""),
+        ("The API key: ", "abcd1234", " works"),
+    ])
+    def test_a_name_in_markdown(self, before, secret, after):
+        assert redact_secrets(before + secret + after) == before + REDACTED + after
+
+    @pytest.mark.parametrize("newline", ["\n", "\\n"])
+    @pytest.mark.parametrize("end", ["-----END PGP PRIVATE KEY BLOCK----- done", ""])
+    def test_a_pgp_private_key(self, newline, end):
+        key = newline.join([
+            "-----BEGIN PGP " "PRIVATE KEY BLOCK-----", "Version: GnuPG v2.0.22 (GNU/Linux)",
+            "Comment: made for a test", "", "lQOYBF+notAKey/123", "=abcd", end,
+        ])
+        out = redact_secrets("key " + key)
+        assert out.startswith("key " + REDACTED)
+        assert "notAKey" not in out and "abcd" not in out
+        assert out.endswith("done") == bool(end)
+
+    def test_ordinary_markdown_stays(self):
+        text = "**Token budget** is 4000. `api_key` is read from the env; the password field is hidden."
+        assert redact_secrets(text) == text
+
+
+class TestLinksInPhpJson:
+    """``json_encode`` escapes every slash."""
+
+    @pytest.mark.parametrize("slash", [r"\/", r"\\/"])
+    @pytest.mark.parametrize("before, secret, after", [
+        ("https://hooks.slack.com/" "services/", "T0000/B0000/notarealtoken", '"}'),
+        ("https://discord.com/api/v10/" "webhooks/", "12345/not-a-real_token", '"}'),
+        ("https://example.webhook.office.com/", "webhookb2/not-a-real@token/x", '"}'),
+        ("https://hooks.zapier.com/hooks/", "catch/12345/notreal/", '"}'),
+        ("https://api.telegram.org/file/bot", "12345:not-a-real-token/doc.pdf", '"}'),
+        ("https://b.s3.amazonaws.com/k?X-Amz-Signature=", "fe5f80f77d5fa3be", '"}'),
+        ("mysql://app:", "Pa55word", '@127.0.0.1:3306/db"}'),
+        ("https://", "notarealtoken12345", '@example.com/x.git"}'),
+    ])
+    def test_the_secret_part_goes(self, slash, before, secret, after):
+        text, expected = (
+            ('{"url": "' + before + part + after).replace("/", slash) for part in (secret, REDACTED)
+        )
+        assert redact_secrets(text) == expected

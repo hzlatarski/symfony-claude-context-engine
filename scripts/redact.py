@@ -20,14 +20,16 @@ REDACTED = "[REDACTED]"
 
 # To the END line, or, in a text that was cut off, as far as the key goes.
 _PRIVATE_KEY_BLOCK = re.compile(
-    r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----"
-    r"(?:.*?-----END [A-Z ]{0,40}PRIVATE KEY-----|[A-Za-z0-9+/=:,\\\s-]*)",
+    r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
+    r"(?:.*?-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
+    # "Version: GnuPG v2 (GNU/Linux)" and the like, then the key itself
+    r"|(?:(?:\s|\\[rn]){0,8}[A-Z][A-Za-z-]{2,20}: [^\n\\]{0,200}){0,8}[A-Za-z0-9+/=:,\\\s-]*)",
     re.DOTALL,
 )
 
 _CREDENTIAL_WORD = (
-    r"(?:secret|password|passwd|passphrase|pwd|token|api[_-]?key|"
-    r"access[_-]?key(?:[_-]?id)?|private[_-]?key|credentials?|"
+    r"(?:secret|password|passwd|passphrase|pwd|token|api[ _-]?key|"
+    r"access[ _-]?key(?:[ _-]?id)?|private[ _-]?key|credentials?|"
     r"_pass(?![a-z])|(?-i:[a-z]Pass(?![a-z])))"  # DB_PASS, smtpPass; "first-pass" is none
 )
 # For a field that is known to be one; in running text these are plain words.
@@ -45,16 +47,23 @@ _QUOTED = (
 )
 
 
+# "&" and ";" end a value before the next parameter of a link or the next
+# command. Inside a word, as in an env file, they belong to the password.
+_INNER_SEPARATOR = r"[&;](?=[^\s&;\"'])(?![\w.%-]{1,64}=)"
+
+
 def _shell_word(plain: str) -> str:
     """One word as a shell reads it: ``"a b"'c'\\ d`` is a single word.
 
-    ``plain`` is the set of characters that end it outside quotes. A quote that
-    is never closed takes the rest of the line.
+    ``plain`` is the set of characters that end it outside quotes, unless more
+    of the word follows (see _INNER_SEPARATOR). A quote that is never closed
+    takes the rest of the line.
     """
+    inner = f"|{_INNER_SEPARATOR}" if plain else ""
     return (
         r"(?P<word>\\{1,4}(?P<escaped>[\"'])(?:(?!\\{1,4}(?P=escaped))[^\n]){1,2000}\\{1,4}(?P=escaped)"
         r"|(?:\\[^\n]|\"(?:\\[^\n]|[^\"\\\n]){0,2000}\"|'[^'\n]{0,2000}'"
-        rf"|[^\s\"'\\{plain}]|[\"'][^\n]*)+)"
+        rf"|[^\s\"'\\{plain}]{inner}|[\"'][^\n]*)+)"
     )
 
 
@@ -65,11 +74,13 @@ _SHELL_ASSIGNMENT = re.compile(
 )
 
 # NAME=value / NAME: value / "name": "value" / 'name' => 'value' where NAME
-# looks like a credential.
+# looks like a credential. Also **NAME:** value and `NAME`: value; the daily
+# log is markdown.
 _ASSIGNMENT = re.compile(
     rf"(?P<head>[A-Za-z0-9_.-]{{0,64}}{_CREDENTIAL_WORD}[A-Za-z0-9_.-]{{0,64}}"
-    rf"\\{{0,4}}[\"']?\s{{0,20}}(?:=>|[:=])\s{{0,20}})"
-    rf"(?:{_QUOTED}|(?P<open>\\{{0,4}}[\"']?)[^\s\"'&;]{{4,}})",
+    rf"(?:\\{{0,4}}[\"']|[`*_]{{0,4}})\s{{0,20}}(?:=>|:|(?P<equals>=))[`*_]{{0,4}}\s{{0,20}})"
+    rf"(?:{_QUOTED}|(?P<open>\\{{0,4}}[\"']?)"
+    rf"(?(equals)(?:[^\s\"'&;]|{_INNER_SEPARATOR})|[^\s\"']){{4,}})",
     re.IGNORECASE,
 )
 
@@ -95,17 +106,39 @@ _CURL_USER = re.compile(
     rf"(?P<head>(?<!\S)-[fgGiIjJklLnNOpqRsSvZ0-6#]{{0,10}}[uU]\s{{0,20}}){_shell_word('')}"
 )
 
+# PHP's json_encode writes "/" as "\/", once more for each level of nesting.
+_SLASH = r"\\{0,4}/"
+
 # scheme://user:password@host, redis://:password@host, https://token@host and
 # https://token:x-oauth-basic@host. The password goes up to the last "@" of the
 # host part, over a quote unless that ends a JSON string. A short name before
 # the ":" or "@" is a user, not a token.
 _URL_CREDENTIALS = re.compile(
-    r"([a-z][a-z0-9+.-]{0,30}://[^:/\s@\"']{0,200}:)"
+    rf"([a-z][a-z0-9+.-]{{0,30}}:{_SLASH}{_SLASH}[^:/\s@\"']{{0,200}}:)"
     r"(?:[^/\s\"']|[\"'](?![,:}\])\s])){1,8192}@",
     re.IGNORECASE,
 )
 _URL_TOKEN = re.compile(
-    r"([a-z][a-z0-9+.-]{0,30}://)[^:/\s@\"']{16,8192}(?::[^/\s\"']{0,8192})?@", re.IGNORECASE,
+    rf"([a-z][a-z0-9+.-]{{0,30}}:{_SLASH}{_SLASH})[^:/\s@\"']{{16,8192}}(?::[^/\s\"']{{0,8192}})?@",
+    re.IGNORECASE,
+)
+
+# A signed link opens the file for whoever has it: S3 and Google Storage
+# (X-…-Signature=), CloudFront (Signature=), Azure (sig=). Only as a query
+# parameter; elsewhere "signature" is an ordinary word in code.
+_URL_SIGNATURE = re.compile(
+    r"((?:[?&;]|\\u0026)(?:[\w.-]{0,40}signature|(?:[\w.-]{0,40}[_.-])?sig)=)[^\s&;\"'<>\\]{8,8192}",
+    re.IGNORECASE,
+)
+# In these links the path is the secret.
+_WEBHOOK = re.compile(
+    r"(\bhooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/"
+    r"|\bdiscord(?:app)?\.com/api/(?:v\d{1,2}/)?webhooks/"
+    r"|\.webhook\.office\.com/"
+    r"|\bhooks\.zapier\.com/hooks/"
+    r"|\bapi\.telegram\.org/(?:file/)?bot)".replace("/", _SLASH)
+    + rf"(?:[^\s\"'<>\\]|{_SLASH}){{8,8192}}",
+    re.IGNORECASE,
 )
 
 _BEARER = re.compile(r"(?i)\b(Bearer\s{1,20})[A-Za-z0-9._~+/=-]{8,}")
@@ -183,6 +216,8 @@ def redact_secrets(value):
         text = _PRIVATE_KEY_BLOCK.sub(REDACTED, value)
         text = _URL_TOKEN.sub(rf"\1{REDACTED}@", text)
         text = _URL_CREDENTIALS.sub(rf"\1{REDACTED}@", text)
+        text = _URL_SIGNATURE.sub(rf"\1{REDACTED}", text)
+        text = _WEBHOOK.sub(rf"\1{REDACTED}", text)
         text = _AUTHORIZATION.sub(lambda m: f"{m[1]}{m[2] or ''}{REDACTED}", text)
         text = _BEARER.sub(rf"\1{REDACTED}", text)
         text = _ATTACHED_PASSWORD.sub(_hide_word, text)
