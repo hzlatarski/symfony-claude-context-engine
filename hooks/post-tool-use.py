@@ -64,10 +64,13 @@ except Exception:  # pragma: no cover — absolute last-resort fallback
 
 # The drawer is committed to git, so credentials must never reach it.
 try:
-    from redact import redact_secrets  # noqa: E402
+    from redact import redact_field, redact_secrets  # noqa: E402
 except Exception:  # pragma: no cover — fail closed: log shape, not content
     def redact_secrets(value):
         return "[REDACTED]" if isinstance(value, str) and value else value
+
+    def redact_field(_name, value):
+        return redact_secrets(value) if isinstance(value, str) else "[REDACTED]"
 
 _LOG_FMT = "%(asctime)s %(levelname)s [post-tool-use] %(message)s"
 try:
@@ -172,10 +175,7 @@ def build_digest(tool_name: str, tool_input: dict) -> dict:
     for key, value in tool_input.items():
         if isinstance(value, (dict, list)):
             continue
-        if isinstance(value, str):
-            digest[key] = _truncate(value)
-        else:
-            digest[key] = value
+        digest[key] = _truncate(redact_field(str(key), value))
     return digest
 
 

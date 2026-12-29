@@ -9,9 +9,11 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from redact import REDACTED, redact_secrets  # noqa: E402
+from redact import REDACTED, redact_field, redact_secrets  # noqa: E402
 
 AWS_ID = "AKIAIOSFODNN7EXAMPLE"
 AWS_SECRET = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
@@ -72,15 +74,83 @@ class TestRedactSecrets:
         text = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3Nza\n-----END OPENSSH PRIVATE KEY-----"
         assert "AAAAB3Nza" not in redact_secrets(text)
 
-    def test_leaves_normal_text_alone(self):
-        text = "git log --all -G'AKIA[0-9A-Z]{16}' -- src/Service/Car/ListingImageService.php"
-        assert redact_secrets(text) == text
+    @pytest.mark.parametrize("text", [
+        "redis://:S3cret-pw@cache:6379/0",
+        "mysql://app:S3cret-pw@x@db/app",
+        "https://S3cret-pw-0123456789@github.com/org/repo.git",
+        'password="S3cret-pw with spaces"',
+        "'password' => 'S3cret-pw; and more'",
+        'curl -d "{\\"password\\": \\"S3cret-pw word\\"}"',
+        'secret: "S3cret-pw',
+        "DB_PASSWORD=x,S3cret-pw)",
+        "Authorization: Basic S3cret-pw==",
+        '-H "Authorization: S3cret-pw123"',
+        "Authorization: Digest username=u, response=S3cret-pw",
+        "tool --api-key S3cret-pw run",
+        "tool --password 'S3cret-pw word' run",
+        "plink -pw S3cret-pw host",
+        "mysqldump -u root -pS3cret-pw app",
+        "sshpass -p S3cret-pw ssh host",
+        "curl -u user:S3cret-pw https://example.invalid",
+        "curl -u 'user:a word S3cret-pw' https://example.invalid",
+        'curl --user user:"a word S3cret-pw" https://example.invalid',
+        "mysql -uroot -p'a word S3cret-pw' app",
+        'sshpass -p "a word S3cret-pw" ssh host',
+        'curl -u "user:a \\" word S3cret-pw"tail-S3cret-pw https://example.invalid',
+        r'curl -u \"user:word S3cret-pw\" https://example.invalid',
+        "mysql -p'a'\"b c\"'S3cret-pw' app",
+        "mysql -p'never closed S3cret-pw",
+        "tool --password 'a'\\''b S3cret-pw' run",
+        "DB_PASSWORD='a'\\''b S3cret-pw' run",
+        'password: "a \\" b S3cret-pw"',
+        "mysql://app:quote'S3cret-pw@db/app",
+        "https://user:" + "x" * 1500 + "S3cret-pw@host/",
+        "https://" + "x" * 1500 + "S3cret-pw@host/",
+        "-----BEGIN RSA PRIVATE KEY-----\nS3cret-pw/cut+off",
+    ])
+    def test_forms_a_command_line_uses(self, text):
+        out = redact_secrets(text)
+        assert "S3cret-pw" not in out
+        assert REDACTED in out
+
+    @pytest.mark.parametrize("text", [
+        "git log --all -G'AKIA[0-9A-Z]{16}' -- src/Service/Car/ListingImageService.php",
+        "The token refresh fails after a password reset; see the `--token` option.",
+        "git clone git@github.com:org/repo.git && docker run -p 8080:80 app",
+        "https://user@example.invalid/path and http://127.0.0.1:8001/a@b",
+        "mysql -u root -P 3306 app < dump.sql",
+        "`mysql -p` asks for it, and --token is optional",
+        "authorization: users sign in first",
+        '{"url":"http://127.0.0.1:8001","mail":"a@example.invalid"}',
+        "it looks for `-----BEGIN PRIVATE KEY-----` in the file. Then it stops.",
+    ])
+    def test_leaves_normal_text_alone(self, text):
+        expected = text.replace("-----BEGIN PRIVATE KEY-----", REDACTED)
+        assert redact_secrets(text) == expected
+
+    @pytest.mark.parametrize(("name", "value", "kept"), [
+        ("password", "hunter2", False), ("apiKey", "abc", False), ("db_token", 1234, False),
+        ("authorization", "abc", False), ("Cookie", "a=b", False), ("basic_auth", "u:p", False),
+        ("basicAuth", "u:p", False), ("authHeader", "x", False), ("userPin", 1234, False),
+        ("otpCode", 1234, False), ("author", "Ann", True), ("shipping", "fast", True),
+        ("password", "", True), ("secret", None, True), ("use_token", True, True),
+        ("query", "plain words", True), ("limit", 5, True),
+    ])
+    def test_a_field_is_judged_by_its_name_too(self, name, value, kept):
+        assert redact_field(name, value) == (value if kept else REDACTED)
+
+    def test_the_rest_of_the_line_stays(self):
+        assert redact_secrets('DB_PASSWORD="a b" npm run x') == f"DB_PASSWORD={REDACTED} npm run x"
+        assert redact_secrets("curl -u 'ann:a b' https://h/") == f"curl -u 'ann:{REDACTED} https://h/"
+        assert redact_secrets("https://h/?token=abcdef&page=2") == f"https://h/?token={REDACTED}&page=2"
+        assert redact_secrets('{"password":"a b","user":"ann"}') == f'{{"password":"{REDACTED}","user":"ann"}}'
 
     def test_non_string_passthrough(self):
         assert redact_secrets(None) is None
         assert redact_secrets(42) == 42
 
     def test_one_very_long_word_does_not_hold_up_the_hook(self):
-        started = time.perf_counter()
-        redact_secrets("a-" * 50_000)
-        assert time.perf_counter() - started < 5  # was minutes
+        for word in ("a-", "-pw ", "mysql ", "password=\\", "x://a:", "mysql -p\"", "password='\\", "-u '", 'token:"\\'):
+            started = time.perf_counter()
+            redact_secrets(word * (60_000 // len(word)))
+            assert time.perf_counter() - started < 5, word  # was minutes
