@@ -7,6 +7,44 @@ import ingest
 import utils
 
 
+@pytest.mark.parametrize("sparse", [True, False])
+def test_recordit_observations_survive_sparse_input_or_failed_repair(tmp_path, monkeypatch, sparse):
+    mid = "123456abcdef"
+    source = tmp_path / (mid + ".md")
+    transcript = "[00:00:01] Speaker: Start.\n" * (1 if sparse else 5)
+    source.write_text(
+        "> This file is a recorded call exported by RecordIt.\n\n# Weekly\n\n## Details\n\n"
+        f"- Date: 2026-12-23 09:00\n- Duration: 00:02:00\n- Meeting id: {mid}\n\n"
+        "## Summary\n\nSummary words\n\n## Action items\n\n(none)\n\n## Comments\n\n(none)\n\n"
+        "## Transcript\n\n" + transcript, encoding="utf-8")
+    concepts = tmp_path / "concepts"
+    concepts.mkdir()
+    for name, path in dict(KNOWLEDGE_DIR=tmp_path, CONCEPTS_DIR=concepts,
+                           CONNECTIONS_DIR=tmp_path/"connections", AGENTS_FILE=source,
+                           COMPILED_TRUTH_FILE=tmp_path/"compiled-truth.md").items():
+        monkeypatch.setattr(ingest, name, path)
+    monkeypatch.setattr(ingest, "read_wiki_index", lambda **kw: "")
+    monkeypatch.setattr(ingest.dedup, "similar_to_text", lambda *a, **k: [])
+    saved = {"ingested_sources": {}}
+    monkeypatch.setattr(ingest, "update_state", lambda fn: fn(saved))
+    calls = []
+
+    def no_credit(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(ingest.subprocess, "run", no_credit)
+    group = utils.SourceGroup(id="calls", type="markdown", include=[], exclude=[],
+                              category="calls", description="recorded calls")
+    _, ok = asyncio.run(ingest.ingest_source_file(group, source, {"ingested_sources": {}}))
+    assert ok and len(calls) == (0 if sparse else 2)
+    assert saved["ingested_sources"][f"calls/{mid}.md"]["hash"] == utils.file_hash(source)
+    observed = ingest.extract_zones(next(concepts.glob("*.md")).read_text(encoding="utf-8")).observed
+    assert f"[src:sources/calls/{mid}.md]" in observed
+    assert ("Summary words" in observed) == (not sparse)
+    assert ("Speaker: Start." in observed) == sparse
+
+
 def run_case(tmp_path, monkeypatch, outcome, first_credit='metadata'):
     knowledge = tmp_path / 'knowledge'
     concepts = knowledge / 'concepts'

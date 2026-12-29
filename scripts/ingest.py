@@ -18,7 +18,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -186,10 +188,74 @@ def _articles_written_for(before: dict[str, str], rel_source: str) -> bool:
     return False
 
 
+def recordit_call(group, path):
+    """Recognize only RecordIt's own meeting exports, never attachments."""
+    if group.id != "calls" or not re.fullmatch(r"[a-f0-9]{12}\.md", path.name):
+        return None
+    text = path.read_text(encoding="utf-8")
+    if not text.startswith("> This file is a recorded call exported by RecordIt.") or (
+            f"\n- Meeting id: {path.stem}\n" not in text):
+        return None
+    header, sep, body = text.partition("\n## Transcript\n")
+    title = re.search(r"^# (.+)$", header, re.M)
+    date = re.search(r"^- Date: ([\d-]+ [\d:]+)\n- Duration: ([\d:]+)$", header, re.M)
+    if not (sep and title and date):
+        return None
+    transcript, _, questions = body.partition("\n## Questions asked\n")
+    lines = [line.partition("] ")[2] for line in transcript.splitlines() if line.strip()]
+    sparse = (len(lines) <= 2 and len(" ".join(lines).split()) <= 24 and not questions
+              and "\n## Action items\n\n(none)\n\n## Comments\n\n(none)\n" in header)
+    summary = header.partition("\n## Summary\n")[2].partition("\n## Action items")[0].strip()
+    return title[1], date[1], date[2], lines, sparse, summary
+
+
+def write_call_record(path, call):
+    """Preserve direct evidence without elevating model inferences into observations."""
+    title, date, duration, lines, sparse, summary = call
+    source = f"sources/calls/{path.name}"
+    slug = f"concepts/recordit-call-{path.stem}"
+    target = KNOWLEDGE_DIR / (slug + ".md")
+    stamp = now_iso()
+    def plain(value):
+        return re.sub(r"[\[\]<>|]", " ", " ".join(value.split()))
+
+    label = plain(title)[:150]
+    facts = [f'RecordIt recorded "{label}" on {date} (duration {duration}).']
+    if sparse:
+        facts.append(f"The saved transcript contains {len(lines)} segment(s).")
+        facts.extend(f'Transcript excerpt — {plain(line)}' for line in lines)
+    elif summary and summary != "(no summary)":
+        facts.append(f"RecordIt’s saved summary reports: {plain(summary)}")
+    else:
+        facts.extend(f'Transcript excerpt — {plain(line)}' for line in lines[:3])
+    article = (
+        f"---\ntitle: {json.dumps(label + ' (' + date + ')', ensure_ascii=False)}\n"
+        f'aliases: []\ntags: [recordit, recording]\nsources:\n  - "{source}"\n'
+        f"source_type: markdown\nsource_category: calls\nconfidence: 1.0\n"
+        f"type: fact\ncreated: {stamp[:10]}\nupdated: {stamp[:10]}\n---\n\n"
+        "## Truth\n\n### Observed\n\n"
+        + "".join(f"- {fact} [src:{source}]\n" for fact in facts)
+        + f"\n## Timeline\n\n### {stamp[:10]} | {source}\n- Imported recording at {stamp}\n"
+    )
+    if target.exists() and target.read_text(encoding="utf-8") != article:
+        raise ValueError(f"Existing article {slug} must be cleaned before replacing it")
+    if not target.exists():
+        with target.open("x", encoding="utf-8") as f:
+            f.write(article)
+    index = KNOWLEDGE_DIR / "index.md"
+    if not index.exists() or f"[[{slug}]]" not in index.read_text(encoding="utf-8"):
+        with index.open("a", encoding="utf-8") as f:
+            f.write(f"\n| [[{slug}]] | {label} ({date}) | {source} | {stamp[:10]} |\n")
+    with (KNOWLEDGE_DIR / "log.md").open("a", encoding="utf-8") as f:
+        f.write(f"\n## [{stamp}] ingest | {path.name}\n- Source: {source}\n"
+                f"- Articles created: [[{slug}]] (local recording evidence)\n")
+
+
 async def ingest_source_file(
     group: SourceGroup,
     file_path: Path,
     state: dict,
+    *, local_call=False,
 ) -> tuple[float, bool]:
     """Ingest a single source file into the knowledge base.
 
@@ -198,6 +264,14 @@ async def ingest_source_file(
     printing "Done." over the top of an error.
     """
     before_snapshot = _articles_snapshot()
+    call = recordit_call(group, file_path)
+    if local_call and not call:
+        raise ValueError("Expected a RecordIt call export")
+    if call and (call[4] or local_call):
+        write_call_record(file_path, call)
+        if not _articles_written_for(before_snapshot, f"sources/calls/{file_path.name}"):
+            return 0.0, False
+        return save_success(group, file_path, state)
 
     handler = get_handler(group.type)
     doc = handler(file_path)
@@ -416,6 +490,10 @@ architectural patterns.
         if _articles_written_for(before_snapshot, rel_source):
             break
         if attempt:
+            if call:
+                write_call_record(file_path, call)
+                if _articles_written_for(before_snapshot, rel_source):
+                    break
             print(f"  Error: citation repair did not credit {rel_source} — "
                   f"not marking {file_path.name} as ingested", file=sys.stderr)
             return 0.0, False
@@ -438,6 +516,10 @@ not sufficient. Do not invent facts or add citations to unsupported claims. Use
 the same restricted tools and article paths to complete the original task.
 """
 
+    return save_success(group, file_path, state)
+
+
+def save_success(group, file_path, state):
     key = source_state_key(group, file_path)
     entry = {
         "hash": file_hash(file_path),
@@ -455,7 +537,7 @@ the same restricted tools and article paths to complete the original task.
     return 0.0, True
 
 
-def ingest_one_safely(group, file_path: Path, state: dict) -> tuple[float, bool]:
+def ingest_one_safely(group, file_path: Path, state: dict, **options) -> tuple[float, bool]:
     """Run one file's ingest, converting any exception into a normal failure.
 
     One unreadable file must not abort the batch. Source handlers are
@@ -471,7 +553,7 @@ def ingest_one_safely(group, file_path: Path, state: dict) -> tuple[float, bool]
     Returns ``(cost, succeeded)``.
     """
     try:
-        return asyncio.run(ingest_source_file(group, file_path, state))
+        return asyncio.run(ingest_source_file(group, file_path, state, **options))
     except Exception as exc:
         print(f"  ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 0.0, False
@@ -481,9 +563,14 @@ def main():
     parser = argparse.ArgumentParser(description="Ingest source files into knowledge base")
     parser.add_argument("--all", action="store_true", help="Force re-ingest all sources")
     parser.add_argument("--source", type=str, help="Only ingest a specific source group by id")
+    parser.add_argument("--file", action="append", help="Limit to these exact source filenames")
+    parser.add_argument("--local-call", action="store_true",
+                        help="Use the exported meeting record without remote synthesis")
     parser.add_argument("--dry-run", action="store_true", help="Show what would be ingested")
     parser.add_argument("--verbose", action="store_true", help="Print per-file decisions")
     args = parser.parse_args()
+    if args.local_call and (args.source != "calls" or not args.file):
+        parser.error("--local-call requires --source calls and --file")
 
     state = update_state(migrate_state_mutator)
 
@@ -507,6 +594,10 @@ def main():
         verbose=args.verbose,
     )
 
+    if args.file:
+        if not args.source:
+            parser.error("--file requires --source")
+        to_ingest = [(g, p) for g, p in to_ingest if p.name in args.file]
     if not to_ingest:
         print("Nothing to ingest — all source files are up to date.")
         return
@@ -549,7 +640,8 @@ def main():
             total_cost=total_cost,
             started_at=started,
         )
-        cost, ok = ingest_one_safely(group, fpath, state)
+        options = {"local_call": True} if args.local_call else {}
+        cost, ok = ingest_one_safely(group, fpath, state, **options)
         total_cost += cost
         key = source_state_key(group, fpath)
         if ok:
