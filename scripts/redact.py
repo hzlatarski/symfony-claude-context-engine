@@ -27,12 +27,13 @@ _PRIVATE_KEY_BLOCK = re.compile(
 
 _CREDENTIAL_WORD = (
     r"(?:secret|password|passwd|passphrase|pwd|token|api[_-]?key|"
-    r"access[_-]?key(?:[_-]?id)?|private[_-]?key|credentials?)"
+    r"access[_-]?key(?:[_-]?id)?|private[_-]?key|credentials?|"
+    r"_pass(?![a-z])|(?-i:[a-z]Pass(?![a-z])))"  # DB_PASS, smtpPass; "first-pass" is none
 )
 # For a field that is known to be one; in running text these are plain words.
 _CREDENTIAL_FIELD = re.compile(
     rf"{_CREDENTIAL_WORD}|authorization|passcode|cookie|jwt|"
-    r"(?:^|[_.-])(?:auth|pw|pin|otp)(?:$|[_.-])",
+    r"(?:^|[_.-])(?:auth|pass|pw|pin|otp)(?:$|[_.-])",
     re.IGNORECASE,
 )
 _CAMEL_CASE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -74,7 +75,7 @@ _ASSIGNMENT = re.compile(
 
 # --password value, -pw value
 _FLAG = re.compile(
-    rf"(?P<head>(?<![\w-])--?(?:[a-z0-9-]{{0,40}}{_CREDENTIAL_WORD}[a-z0-9-]{{0,20}}|pw)\s{{1,20}})"
+    rf"(?P<head>(?<![\w-])--?(?:[a-z0-9-]{{0,40}}{_CREDENTIAL_WORD}[a-z0-9-]{{0,20}}|pass|pw)\s{{1,20}})"
     rf"(?!-){_shell_word('')}",
     re.IGNORECASE,
 )
@@ -88,17 +89,23 @@ _ATTACHED_PASSWORD = re.compile(
 _USER_OPTION = re.compile(
     rf"(?P<head>(?<!\S)(?:-u|--user|--proxy-user)(?:\s{{1,20}}|=)){_shell_word('')}"
 )
+# curl -sSuuser:SECRET, after flags that take no value: -XPUT is not a user.
+_CURL_LINE = re.compile(r"\bcurl(?:\.exe)?\b[^\n]*")
+_CURL_USER = re.compile(
+    rf"(?P<head>(?<!\S)-[fgGiIjJklLnNOpqRsSvZ0-6#]{{0,10}}[uU]\s{{0,20}}){_shell_word('')}"
+)
 
-# scheme://user:password@host, redis://:password@host, https://token@host. The
-# password goes up to the last "@" of the host part, over a quote unless that
-# ends a JSON string. A short name before the "@" is a user, not a token.
+# scheme://user:password@host, redis://:password@host, https://token@host and
+# https://token:x-oauth-basic@host. The password goes up to the last "@" of the
+# host part, over a quote unless that ends a JSON string. A short name before
+# the ":" or "@" is a user, not a token.
 _URL_CREDENTIALS = re.compile(
     r"([a-z][a-z0-9+.-]{0,30}://[^:/\s@\"']{0,200}:)"
     r"(?:[^/\s\"']|[\"'](?![,:}\])\s])){1,8192}@",
     re.IGNORECASE,
 )
 _URL_TOKEN = re.compile(
-    r"([a-z][a-z0-9+.-]{0,30}://)[^:/\s@\"']{16,8192}@", re.IGNORECASE,
+    r"([a-z][a-z0-9+.-]{0,30}://)[^:/\s@\"']{16,8192}(?::[^/\s\"']{0,8192})?@", re.IGNORECASE,
 )
 
 _BEARER = re.compile(r"(?i)\b(Bearer\s{1,20})[A-Za-z0-9._~+/=-]{8,}")
@@ -149,7 +156,8 @@ def _hide_long_word(match: re.Match) -> str:
 
 def _hide_after_user(match: re.Match) -> str:
     user, colon, _password = match["word"].partition(":")
-    return f"{match['head']}{user}:{REDACTED}" if colon else match[0]
+    quote = re.match(r"\\*[\"']|", match["word"])[0]
+    return f"{match['head']}{user}:{REDACTED}{quote}" if colon else match[0]
 
 
 def redact_field(name: str, value):
@@ -173,12 +181,13 @@ def redact_secrets(value):
         return value
     try:
         text = _PRIVATE_KEY_BLOCK.sub(REDACTED, value)
-        text = _URL_CREDENTIALS.sub(rf"\1{REDACTED}@", text)
         text = _URL_TOKEN.sub(rf"\1{REDACTED}@", text)
+        text = _URL_CREDENTIALS.sub(rf"\1{REDACTED}@", text)
         text = _AUTHORIZATION.sub(lambda m: f"{m[1]}{m[2] or ''}{REDACTED}", text)
         text = _BEARER.sub(rf"\1{REDACTED}", text)
         text = _ATTACHED_PASSWORD.sub(_hide_word, text)
         text = _USER_OPTION.sub(_hide_after_user, text)
+        text = _CURL_LINE.sub(lambda m: _CURL_USER.sub(_hide_after_user, m[0]), text)
         text = _FLAG.sub(_hide_long_word, text)
         text = _SHELL_ASSIGNMENT.sub(_hide_long_word, text)
         text = _ASSIGNMENT.sub(_hide_value, text)

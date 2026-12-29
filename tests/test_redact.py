@@ -100,6 +100,18 @@ class TestRedactSecrets:
         r'curl -u \"user:word S3cret-pw\" https://example.invalid',
         "mysql -p'a'\"b c\"'S3cret-pw' app",
         "mysql -p'never closed S3cret-pw",
+        "curl -uuser:S3cret-pw https://example.invalid",
+        "curl -s -kLu user:S3cret-pw https://example.invalid",
+        "curl -x proxy -U user:S3cret-pw https://example.invalid",
+        "curl --user user:S3cret-pw -XPUT https://example.invalid",
+        "curl --proxy-user p:S3cret-pw -u u:S3cret-pw https://example.invalid",
+        "curl -XPUT -uuser:S3cret-pw https://example.invalid",
+        "curl -d 'a|b;c' -uuser:S3cret-pw https://example.invalid",
+        "https://S3cret-pw-0123456789:x-oauth-basic@github.com/org/repo.git",
+        "https://S3cret-pw-0123456789:@api.example.invalid/v1",
+        "DB_PASS=S3cret-pw run",
+        '{"smtpPass": "S3cret-pw"}',
+        "tool --pass S3cret-pw run",
         "tool --password 'a'\\''b S3cret-pw' run",
         "DB_PASSWORD='a'\\''b S3cret-pw' run",
         'password: "a \\" b S3cret-pw"',
@@ -120,6 +132,7 @@ class TestRedactSecrets:
         "https://user@example.invalid/path and http://127.0.0.1:8001/a@b",
         "mysql -u root -P 3306 app < dump.sql",
         "`mysql -p` asks for it, and --token is optional",
+        "first-pass: review notes; bypass=allowed; curl -LO https://example.invalid/a:b",
         "authorization: users sign in first",
         '{"url":"http://127.0.0.1:8001","mail":"a@example.invalid"}',
         "it looks for `-----BEGIN PRIVATE KEY-----` in the file. Then it stops.",
@@ -132,7 +145,8 @@ class TestRedactSecrets:
         ("password", "hunter2", False), ("apiKey", "abc", False), ("db_token", 1234, False),
         ("authorization", "abc", False), ("Cookie", "a=b", False), ("basic_auth", "u:p", False),
         ("basicAuth", "u:p", False), ("authHeader", "x", False), ("userPin", 1234, False),
-        ("otpCode", 1234, False), ("author", "Ann", True), ("shipping", "fast", True),
+        ("otpCode", 1234, False), ("pass", "x", False), ("db_pass", "x", False),
+        ("smtpPass", "x", False), ("compass", "north", True), ("author", "Ann", True), ("shipping", "fast", True),
         ("password", "", True), ("secret", None, True), ("use_token", True, True),
         ("query", "plain words", True), ("limit", 5, True),
     ])
@@ -141,7 +155,7 @@ class TestRedactSecrets:
 
     def test_the_rest_of_the_line_stays(self):
         assert redact_secrets('DB_PASSWORD="a b" npm run x') == f"DB_PASSWORD={REDACTED} npm run x"
-        assert redact_secrets("curl -u 'ann:a b' https://h/") == f"curl -u 'ann:{REDACTED} https://h/"
+        assert redact_secrets("curl -u 'ann:a b' https://h/") == f"curl -u 'ann:{REDACTED}' https://h/"
         assert redact_secrets("https://h/?token=abcdef&page=2") == f"https://h/?token={REDACTED}&page=2"
         assert redact_secrets('{"password":"a b","user":"ann"}') == f'{{"password":"{REDACTED}","user":"ann"}}'
 
