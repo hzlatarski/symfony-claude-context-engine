@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -656,6 +657,36 @@ def _today_flush_total(state: dict) -> float:
     )
 
 
+def _set_windows_priority(priority_class: int) -> None:
+    """Best effort: a refused priority change must never stop a flush."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), priority_class):
+            logging.warning("Could not change the flush process priority")
+    except Exception as exc:
+        logging.warning("Could not change the flush process priority: %s", exc)
+
+
+@contextmanager
+def _background_priority():
+    """Let the user's own programs go first while transcripts are embedded.
+
+    Only around the embedding: child processes inherit the priority, and the
+    ``claude`` summary call has a deadline.
+    """
+    _set_windows_priority(0x00004000)  # BELOW_NORMAL_PRIORITY_CLASS
+    try:
+        yield
+    finally:
+        _set_windows_priority(0x00000020)  # NORMAL_PRIORITY_CLASS
+
+
 def _serialized_session_flush(func):
     """Decorator holding the per-session lock across the complete transaction."""
     def wrapped():
@@ -696,7 +727,8 @@ def main():
     if transcript_archive is not None:
         try:
             from transcript import embed_transcript_file
-            raw_count = embed_transcript_file(transcript_archive)
+            with _background_priority():
+                raw_count = embed_transcript_file(transcript_archive)
             logging.info(
                 "Embedded %d raw transcript chunks for session %s",
                 raw_count,

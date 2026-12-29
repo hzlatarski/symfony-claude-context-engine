@@ -170,10 +170,10 @@ def reindex_daily(force: bool = False) -> tuple[int, int]:
 
             if daily.suffix == ".jsonl":
                 from transcript import embed_transcript_file
-                embed_transcript_file(daily)
+                embed_transcript_file(daily, force=force)
             else:
                 with FileLock(str(daily_file_lock_path(daily))):
-                    embed_daily_file(daily)
+                    embed_daily_file(daily, force=force)
             vector_hashes[rel] = h
             hash_updates[rel] = h
             embedded += 1

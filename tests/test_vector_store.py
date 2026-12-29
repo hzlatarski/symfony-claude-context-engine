@@ -273,7 +273,7 @@ class TestVectorStoreBasics:
         monkeypatch.setattr(
             vector_store,
             "replace_chunks_for_source",
-            lambda source, chunks: replacements.append((source, chunks)),
+            lambda source, chunks, force=False: replacements.append((source, chunks)),
         )
         monkeypatch.setattr(
             vector_store,
@@ -447,6 +447,102 @@ class TestVectorStoreBasics:
             }])
 
         assert store.search_daily_exact("complete staged replacement")
+
+    @staticmethod
+    def _chunks(source, *texts):
+        return [
+            {
+                "chunk_id": f"c{number}",
+                "source_file": source,
+                "text": text,
+                "metadata": {"section": f"record {number}", "date": "2026-07-28"},
+            }
+            for number, text in enumerate(texts, start=1)
+        ]
+
+    @staticmethod
+    def _record_embedded(store, monkeypatch):
+        """Collect every text that is sent to the embedding step."""
+        embedded = []
+        original = store._upsert_prepared_chunks
+
+        def recording(prepared):
+            embedded.extend(text for _id, text, _metadata in prepared)
+            original(prepared)
+
+        monkeypatch.setattr(store, "_upsert_prepared_chunks", recording)
+        return embedded
+
+    def test_replacing_with_identical_chunks_embeds_nothing(self, store, monkeypatch):
+        source = "daily/transcripts/s1.jsonl"
+        chunks = self._chunks(source, "first message", "second message")
+        store.replace_chunks_for_source(source, chunks)
+        embedded = self._record_embedded(store, monkeypatch)
+
+        store.replace_chunks_for_source(source, chunks)
+
+        assert embedded == []
+        assert len(store.search_daily_exact("first message")) == 1
+        assert len(store.search_daily_exact("second message")) == 1
+
+    def test_replacement_embeds_only_new_chunks(self, store, monkeypatch):
+        source = "daily/transcripts/s1.jsonl"
+        other = "daily/transcripts/s2.jsonl"
+        store.replace_chunks_for_source(source, self._chunks(source, "kept text", "old text"))
+        store.upsert_chunk("other", other, "other session", {"date": "2026-07-28"})
+        embedded = self._record_embedded(store, monkeypatch)
+
+        store.replace_chunks_for_source(
+            source, self._chunks(source, "kept text", "changed text", "appended text")
+        )
+
+        assert embedded == ["changed text", "appended text"]
+        assert store.search_daily_exact("old text") == []
+        assert len(store.search_daily_exact("other session")) == 1
+        for text in ("kept text", "changed text", "appended text"):
+            found = store.search_daily_exact(text)
+            assert [hit["metadata"]["source_file"] for hit in found] == [source]
+
+    def test_replacement_resumes_after_failed_promotion(self, store, monkeypatch):
+        source = "daily/transcripts/s1.jsonl"
+        chunks = self._chunks(source, "staged text")
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                store,
+                "_update_prepared_metadata",
+                lambda prepared: (_ for _ in ()).throw(RuntimeError("promotion failed")),
+            )
+            with pytest.raises(RuntimeError, match="promotion failed"):
+                store.replace_chunks_for_source(source, chunks)
+        embedded = self._record_embedded(store, monkeypatch)
+
+        store.replace_chunks_for_source(source, chunks)
+
+        assert embedded == []
+        found = store.search_daily_exact("staged text")
+        assert [hit["metadata"]["source_file"] for hit in found] == [source]
+
+    def test_forced_replacement_embeds_stored_chunks_again(self, store, monkeypatch):
+        """reindex.py --all must rebuild vectors even when every ID is stored."""
+        source = "daily/transcripts/s1.jsonl"
+        chunks = self._chunks(source, "first message", "second message")
+        store.replace_chunks_for_source(source, chunks)
+        embedded = self._record_embedded(store, monkeypatch)
+
+        store.replace_chunks_for_source(source, chunks, force=True)
+
+        assert embedded == ["first message", "second message"]
+        for text in embedded:
+            found = store.search_daily_exact(text)
+            assert [hit["metadata"]["source_file"] for hit in found] == [source]
+
+    def test_replacing_with_no_chunks_removes_the_source(self, store):
+        source = "daily/transcripts/s1.jsonl"
+        store.replace_chunks_for_source(source, self._chunks(source, "gone text"))
+
+        store.replace_chunks_for_source(source, [])
+
+        assert store.search_daily_exact("gone text") == []
 
     def test_upsert_article_rejects_invalid_zone(self, store):
         with pytest.raises(ValueError, match="zone"):
