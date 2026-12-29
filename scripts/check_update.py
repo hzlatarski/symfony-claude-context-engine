@@ -163,7 +163,8 @@ def _read_cache(cache_file: Path) -> tuple[float, str | None]:
 
 def _write_cache(cache_file: Path, version: str | None) -> None:
     try:
-        cache_file.write_text(f"{time.time():.0f} {version or ''}".strip(), encoding="utf-8")
+        # Rounded down: a time in the future would not count as fresh.
+        cache_file.write_text(f"{int(time.time())} {version or ''}".strip(), encoding="utf-8")
     except OSError:
         pass
 

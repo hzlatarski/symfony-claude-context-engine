@@ -17,6 +17,8 @@ def seeded_store(tmp_path, monkeypatch):
     import vector_store
 
     monkeypatch.setattr(config, "CHROMA_DB_DIR", tmp_path / "chroma")
+    # The quarantine list is read from here on every search.
+    monkeypatch.setattr(config, "KNOWLEDGE_DIR", tmp_path / "knowledge")
     try:
         from chromadb.api.shared_system_client import SharedSystemClient
         SharedSystemClient._identifier_to_system = {}
@@ -157,7 +159,10 @@ class TestSearchKnowledgeImpl:
         knowledge_mcp_server._search_knowledge_impl("q", mode="hybrid")
         assert calls == ["vector", "bm25", "hybrid"]
 
-    def test_quarantined_excluded_by_default(self, seeded_store):
+    def test_quarantined_excluded_by_default(self, seeded_store, tmp_path):
+        from utils import save_contradictions
+
+        save_contradictions({"concepts/quarantined-one"}, tmp_path / "knowledge" / "contradictions.json")
         seeded_store.upsert_article(
             slug="concepts/quarantined-one",
             title="Quarantined",
@@ -175,7 +180,10 @@ class TestSearchKnowledgeImpl:
         slugs = {r["slug"] for r in results}
         assert "concepts/quarantined-one" not in slugs
 
-    def test_quarantined_included_when_opted_in(self, seeded_store):
+    def test_quarantined_included_when_opted_in(self, seeded_store, tmp_path):
+        from utils import save_contradictions
+
+        save_contradictions({"concepts/quarantined-two"}, tmp_path / "knowledge" / "contradictions.json")
         seeded_store.upsert_article(
             slug="concepts/quarantined-two",
             title="Quarantined",

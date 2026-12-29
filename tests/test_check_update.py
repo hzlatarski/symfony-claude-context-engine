@@ -49,6 +49,14 @@ def test_every_project_hears_about_the_update_from_one_request(install, remote):
     assert remote.requests == 1
 
 
+def test_an_answer_counts_in_the_second_it_was_saved(install, remote, monkeypatch):
+    monkeypatch.setattr(check_update.time, "time", lambda: 1_800_000_000.7)
+    install("1.0.0")
+    check_update.probe()
+    check_update.probe()
+    assert remote.requests == 1
+
+
 def test_an_upgraded_project_is_silent_while_the_others_are_not(install, remote):
     install("1.0.0", "old")
     assert check_update.probe()

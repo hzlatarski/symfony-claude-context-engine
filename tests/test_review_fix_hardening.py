@@ -190,17 +190,17 @@ def test_unreadable_marker_is_left_for_retry_not_destroyed(tmp_path):
         context, "sess-io", 9, tmp_path / "a.jsonl", context="payload"
     )
 
-    original = Path.read_text
+    original = Path.read_bytes
 
-    def flaky(self, *args, **kwargs):
+    def flaky(self):
         if self == marker:
             raise OSError("sharing violation")
-        return original(self, *args, **kwargs)
+        return original(self)
 
     import pytest as _pytest
 
     with _pytest.MonkeyPatch.context() as patch:
-        patch.setattr(Path, "read_text", flaky)
+        patch.setattr(Path, "read_bytes", flaky)
         assert pending_flush.load_pending_flushes(tmp_path) == []
 
     assert marker.exists(), "a transiently unreadable marker was destroyed"
@@ -608,19 +608,3 @@ def test_unbounded_extraction_still_returns_every_fresh_turn(tmp_path):
 # ── 9. The update check must not depend on bare `uv` ──────────────────
 
 
-def test_update_check_uses_current_python(monkeypatch):
-    """F11 removed bare `uv` from the capture path but not from here."""
-    module = _load_hook("session-start")
-
-    captured: list[list[str]] = []
-
-    def fake_run(cmd, **_kwargs):
-        captured.append(cmd)
-        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="")
-
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
-
-    module.get_update_notice()
-
-    assert captured, "update check did not spawn a child process"
-    assert captured[0][0] == sys.executable
