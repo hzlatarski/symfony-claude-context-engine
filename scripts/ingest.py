@@ -434,10 +434,10 @@ architectural patterns.
 - Append log at: {log_rel}
 """
 
-    request_prompt = prompt
+    first_prompt = prompt
     for attempt in range(2):
         # Auth, command and transport errors are not citation-repair requests.
-        if not run_agent(request_prompt, MODEL_INGEST, KNOWLEDGE_DIR):
+        if not run_agent(prompt, MODEL_INGEST, KNOWLEDGE_DIR):
             return 0.0, False
 
         # Exit 0 isn't proof of work, and recording the hash makes the file
@@ -458,7 +458,7 @@ architectural patterns.
                    for p, article_hash in _articles_snapshot().items()
                    if before_snapshot.get(p) != article_hash]
         print(f"  Retrying once to repair missing inline citation for {rel_source}")
-        request_prompt = prompt + f"""
+        prompt = first_prompt + f"""
 
 ## Automatic citation-repair request
 

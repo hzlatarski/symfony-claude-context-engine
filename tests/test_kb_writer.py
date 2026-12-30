@@ -67,7 +67,8 @@ def test_an_untouched_crlf_article_is_no_proof(kb, monkeypatch) -> None:
     assert state["ingested_daily"] == {} and state["ingested_sources"] == {}
 
 
-def test_an_ingest_that_only_extends_the_build_log_counts(kb, monkeypatch) -> None:
+def test_an_ingest_that_only_extends_the_build_log_does_not_count(kb, monkeypatch) -> None:
+    """Unlike compile: RecordIt finds a call through the claims that cite it."""
     group, source = _source(kb)
 
     def run(*_args, **_kwargs):
@@ -77,7 +78,7 @@ def test_an_ingest_that_only_extends_the_build_log_counts(kb, monkeypatch) -> No
 
     monkeypatch.setattr(subprocess, "run", run)
 
-    assert asyncio.run(ingest.ingest_source_file(group, source, {"ingested_sources": {}}))[1] is True
+    assert asyncio.run(ingest.ingest_source_file(group, source, {"ingested_sources": {}}))[1] is False
 
 
 @pytest.mark.parametrize(("added", "credited"), [
@@ -125,7 +126,8 @@ def test_source_files_that_gave_up_are_not_called_up_to_date(kb, monkeypatch, ca
         ingest.record_failure({}, ingest.source_state_key(group, source), utils.file_hash(source))
 
     with pytest.raises(SystemExit) as stopped:
-        ingest._run(argparse.Namespace(source=None, all=False, verbose=False, dry_run=False))
+        ingest._run(argparse.Namespace(source=None, all=False, verbose=False, dry_run=False,
+                                       file=None, local_call=False))
 
     assert stopped.value.code == 1
     assert "up to date" not in capsys.readouterr().out
@@ -233,7 +235,8 @@ def test_a_usage_limit_stops_the_ingest_and_counts_no_failure(kb, monkeypatch, c
     )
 
     with pytest.raises(SystemExit):
-        ingest._run(argparse.Namespace(all=False, source=None, dry_run=False, verbose=False))
+        ingest._run(argparse.Namespace(all=False, source=None, dry_run=False, verbose=False,
+                                       file=None, local_call=False))
 
     assert len(calls) == 1
     assert "failed_sources" not in utils.load_state()
