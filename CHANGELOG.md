@@ -4,6 +4,20 @@ All notable changes to the Claude Context Engine — Symfony Edition are tracked
 
 The version recorded in `VERSION` at the repo root is the source of truth. The `check_update.py` helper compares it against `https://raw.githubusercontent.com/hzlatarski/symfony-claude-context-engine/main/VERSION` to surface upgrade prompts.
 
+## [0.18.0] — 2026-12-30
+
+The import rules that RecordIt used on a branch of its own are now part of the main version, as an option per source group. Nothing changes for a project that does not set the option.
+
+### Added
+
+- **`strict_proof` for a source group** in `sources.yaml`: a source counts as ingested only when an **Observed** claim cites it. A citation in the frontmatter, the timeline, a Synthesized claim or `log.md` is not enough. If the first run leaves it out, one repair run is started to add it. Off by default; on by itself in a `sources.yaml` that RecordIt wrote.
+- **`ingest.py --file NAME`** (with `--source`, repeatable) ingests only these files of the group and opens no other one.
+- **Recorded calls exported by RecordIt**, in a strict group: a call with almost no speech is stored directly from its export, without a model run, and so is a call whose repair run gave no citation. `--local-call` asks for this.
+
+### Changed
+
+- `pypdf` is installed with the compiler, so `type: pdf` groups work without an extra step. `pymupdf4llm` stays opt-in and is used instead when present.
+
 ## [0.17.1] — 2026-12-29
 
 ### Security
