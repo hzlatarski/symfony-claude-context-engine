@@ -988,8 +988,10 @@ def _make_server():
         Complements search_knowledge (which searches compiled articles).
 
         Run `index_codebase.py --all` first if the index is empty.
-        The index is auto-updated after every Write/Edit via the
-        PostToolUse hook — no manual refresh needed in normal operation.
+        The index can lag behind edits, also those of this session: it is
+        refreshed only by `index_codebase.py` (by default changed files
+        only), by `watch.py`, or by a hook the project added for it. When a result
+        looks stale, run `index_codebase.py`.
 
         Indexed: src/**/*.php, assets/controllers/**/*.js,
         templates/**/*.twig, config/**/*.yaml

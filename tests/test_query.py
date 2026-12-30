@@ -1,8 +1,9 @@
 """Tests for query.py's retrieval pipeline.
 
 The LLM synthesis step is not exercised here — that requires a real
-Claude subprocess and live cost. Instead, we lock down the two pure
-functions that decide which articles get sent to the LLM:
+Claude subprocess and live cost. The prompt is checked with a fake SDK,
+and we lock down the two pure functions that decide which articles get
+sent to the LLM:
 
 - ``select_relevant_articles`` — should call hybrid_search, dedupe by
   slug (so an article whose two zones both score high doesn't eat two
@@ -127,3 +128,56 @@ class TestBuildRetrievedContext:
     def test_empty_selection_returns_empty_string(self, patch_kb):
         import query
         assert query.build_retrieved_context([]) == ""
+
+
+class TestPrompt:
+    @pytest.mark.parametrize("file_back", [False, True])
+    def test_asks_for_the_gaps_section(self, patch_kb, monkeypatch, file_back):
+        """Every answer must list what the articles do not cover."""
+        import asyncio
+        import sys
+        import types
+
+        import query
+
+        (patch_kb / "concepts" / "alpha.md").write_text("alpha body", encoding="utf-8")
+        prompts: list[str] = []
+
+        async def fake_query(prompt, options):
+            prompts.append(prompt)
+            return
+            yield  # makes this an async generator
+
+        sdk = types.ModuleType("claude_agent_sdk")
+        sdk.query = fake_query
+        sdk.ClaudeAgentOptions = lambda **kwargs: kwargs
+        for name in ("AssistantMessage", "ResultMessage", "TextBlock"):
+            setattr(sdk, name, type(name, (), {}))
+        monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk)
+        monkeypatch.setattr(
+            query, "select_relevant_articles",
+            lambda question, top_k: [{"slug": "concepts/alpha"}],
+        )
+        monkeypatch.setattr(query, "update_state", lambda change: change({}))
+        # run_query drops the key from the environment; put it back afterwards.
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+
+        asyncio.run(query.run_query("What is alpha?", file_back=file_back))
+
+        assert len(prompts) == 1
+        instructions = prompts[0].split("## Pre-selected articles")[0]
+        assert "## What the brain doesn't know yet" in instructions
+        assert "Never omit this section" in instructions
+        assert ("Write no text after the filing" in prompts[0]) is file_back
+
+    def test_no_article_found_names_the_gap(self, patch_kb, monkeypatch):
+        import asyncio
+
+        import query
+
+        pytest.importorskip("claude_agent_sdk")
+        monkeypatch.setattr(query, "select_relevant_articles", lambda question, top_k: [])
+
+        answer = asyncio.run(query.run_query("What is alpha?"))
+
+        assert "## What the brain doesn't know yet" in answer

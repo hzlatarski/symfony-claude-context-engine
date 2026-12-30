@@ -4,6 +4,16 @@ All notable changes to the Claude Context Engine — Symfony Edition are tracked
 
 The version recorded in `VERSION` at the repo root is the source of truth. The `check_update.py` helper compares it against `https://raw.githubusercontent.com/hzlatarski/symfony-claude-context-engine/main/VERSION` to surface upgrade prompts.
 
+## [0.18.1] — 2026-12-30
+
+### Changed
+
+- **`query.py` asks for a last section, "What the brain doesn't know yet"**, in every answer: parts of the question the articles do not cover, claims without a citation, and facts that look stale or contradict each other.
+
+### Fixed
+
+- The help text of `search_codebase` said a hook refreshes the code index after every edit. The compiler installs no such hook. The text now says what does refresh it, and that results can lag behind edits.
+
 ## [0.18.0] — 2026-12-30
 
 The import rules that RecordIt used on a branch of its own are now part of the main version, as an option per source group. Nothing changes for a project that does not set the option.

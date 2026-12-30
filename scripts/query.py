@@ -95,7 +95,9 @@ async def run_query(
             "Hybrid retrieval returned zero results for this query. "
             "Either the knowledge base does not contain relevant content, "
             "or the BM25/vector indexes are stale — try running "
-            "`reindex.py --all` and retry."
+            "`reindex.py --all` and retry.\n\n"
+            "## What the brain doesn't know yet\n\n"
+            "- No article was found for this question."
         )
 
     retrieved = build_retrieved_context(selected)
@@ -123,6 +125,9 @@ After answering, do the following:
    - Question: {question}
    - Consulted: [[list of articles read]]
    - Filed to: [[qa/article-name]]
+
+Keep the "What the brain doesn't know yet" section in the filed article too.
+Write no text after the filing: that section stays the end of your answer.
 """
 
     prompt = f"""You are a knowledge base query engine. Answer the user's question
@@ -138,6 +143,14 @@ using the retrieved articles below.
 4. Cite your sources using [[wikilinks]] (e.g. [[concepts/supabase-auth]]).
 5. If the retrieved articles don't contain relevant information, say so
    honestly rather than guessing.
+6. End every answer with a "## What the brain doesn't know yet" section.
+   List, as short bullets, the honest gaps behind THIS answer:
+   - parts of the question the retrieved articles do not cover at all;
+   - claims you made that no cited article backs up (mark them "uncited");
+   - facts that look stale (old dates, superseded decisions) or that
+     contradict each other across articles.
+   If there are no gaps, write a single bullet: "- None found for this
+   question." Never omit this section.
 
 ## Pre-selected articles (top {len(selected)} by hybrid retrieval)
 
