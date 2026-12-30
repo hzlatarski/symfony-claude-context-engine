@@ -107,11 +107,13 @@ def collect_files_to_ingest(
     force_all: bool = False,
     only_source: str | None = None,
     verbose: bool = False,
+    only_files: list[str] | None = None,
 ) -> tuple[list[tuple[SourceGroup, Path]], list[str]]:
     """Resolve all source files, filter to new/changed ones.
 
     Returns them with the keys of the files that were set aside after repeated
-    failure: those are in no way "up to date".
+    failure: those are in no way "up to date". ``only_files`` limits both to
+    these exact file names; no other file is even opened.
     """
     ingested_sources = state.get("ingested_sources", {})
     to_ingest: list[tuple[SourceGroup, Path]] = []
@@ -126,6 +128,8 @@ def collect_files_to_ingest(
             print(f"  {group.id}: {len(files)} files resolved")
 
         for fpath in files:
+            if only_files is not None and fpath.name not in only_files:
+                continue
             key = source_state_key(group, fpath)
             current_hash = file_hash(fpath)
 
@@ -159,11 +163,15 @@ def _articles_written_for(before: dict[str, str | None], rel_source: str) -> boo
     anywhere: RecordIt finds and removes a call through the claims that cite it,
     so a citation in the metadata, the Timeline or a Synthesized claim cannot
     complete an ingestion. For the same reason an entry in log.md is no proof.
-    An article that was unreadable before the run proves nothing.
+    An article in a subfolder is no proof either: neither the search index nor
+    RecordIt's removal reads one. An article that was unreadable before the run
+    proves nothing.
     """
     anchor = f"[src:{rel_source}]"
     for path, digest in _articles_snapshot().items():
         if digest is None or before.get(path, "") in (None, digest):
+            continue
+        if Path(path).parent not in (CONCEPTS_DIR, CONNECTIONS_DIR):
             continue
         try:
             content = Path(path).read_text(encoding="utf-8", errors="ignore")
@@ -556,10 +564,8 @@ def _run(args: argparse.Namespace) -> None:
         force_all=args.all,
         only_source=args.source,
         verbose=args.verbose,
+        only_files=args.file,
     )
-    if args.file:
-        to_ingest = [(g, p) for g, p in to_ingest if p.name in args.file]
-        exhausted = [key for key in exhausted if key.partition("/")[2] in args.file]
 
     if not to_ingest:
         if exhausted:

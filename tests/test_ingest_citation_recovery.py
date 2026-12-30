@@ -149,28 +149,47 @@ def test_usage_limit_stops_the_batch_without_a_repair_attempt(tmp_path, monkeypa
         run_case(tmp_path, monkeypatch, 'usage_limit')
 
 
-def test_file_option_ignores_other_pending_and_given_up_sources(tmp_path, monkeypatch, capsys):
+def test_file_option_never_opens_other_sources(tmp_path, monkeypatch, capsys):
     group = utils.SourceGroup(id='calls', type='markdown', include=[], exclude=[],
                               category='calls', description='recorded calls')
-    wanted, other = tmp_path / 'wanted.md', tmp_path / 'other.md'
-    monkeypatch.setattr(ingest, 'update_state', lambda fn: {'ingested_sources': {}})
-    monkeypatch.setattr(ingest, 'load_sources_config', lambda: [group])
-    monkeypatch.setattr(ingest, 'collect_files_to_ingest',
-                        lambda *a, **k: ([(group, wanted), (group, other)], ['calls/gave-up.md']))
+    names = ['wanted.md', 'gave-up.md', 'locked.md']
+    state = {'ingested_sources': {}, 'failed_sources': {
+        'calls/gave-up.md': {'hash': 'same', 'attempts': ingest.MAX_INGEST_ATTEMPTS}}}
 
-    def run(*names):
-        argv = ['ingest.py', '--source', 'calls', '--dry-run']
-        for name in names:
-            argv += ['--file', name]
-        monkeypatch.setattr(ingest.sys, 'argv', argv)
+    def fake_hash(path):
+        if path.name == 'locked.md':
+            raise PermissionError('another program holds this file')
+        return 'same'
+
+    monkeypatch.setattr(ingest, 'file_hash', fake_hash)
+    monkeypatch.setattr(ingest, 'update_state', lambda fn: state)
+    monkeypatch.setattr(ingest, 'load_sources_config', lambda: [group])
+    monkeypatch.setattr(ingest, 'resolve_source_files', lambda g: [tmp_path / n for n in names])
+
+    def run(name):
+        monkeypatch.setattr(ingest.sys, 'argv',
+                            ['ingest.py', '--source', 'calls', '--dry-run', '--file', name])
         ingest.main()
         return capsys.readouterr().out
 
     out = run('wanted.md')
-    assert 'wanted.md' in out and 'other.md' not in out
-    assert 'up to date' in run('unrelated.md'), 'a call that gave up earlier is not this one'
+    assert 'wanted.md' in out and 'gave-up.md' not in out
+    assert 'up to date' in run('unknown.md'), 'a call that gave up earlier is not this one'
     with pytest.raises(SystemExit):
         run('gave-up.md')
+
+
+def test_article_in_a_subfolder_is_no_proof(tmp_path, monkeypatch):
+    concepts = tmp_path / 'concepts'
+    monkeypatch.setattr(ingest, 'CONCEPTS_DIR', concepts)
+    monkeypatch.setattr(ingest, 'CONNECTIONS_DIR', tmp_path / 'connections')
+    (concepts / 'meetings').mkdir(parents=True)
+    before = ingest._articles_snapshot()
+    text = '## Truth\n\n### Observed\n\n- A fact [src:sources/calls/a.md]\n'
+    (concepts / 'meetings' / 'a.md').write_text(text, encoding='utf-8')
+    assert not ingest._articles_written_for(before, 'sources/calls/a.md')
+    (concepts / 'a.md').write_text(text, encoding='utf-8')
+    assert ingest._articles_written_for(before, 'sources/calls/a.md')
 
 
 @pytest.mark.parametrize('argv', [
