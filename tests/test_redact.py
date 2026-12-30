@@ -16,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from redact import REDACTED, redact_field, redact_secrets  # noqa: E402
 
 AWS_ID = "AKIAIOSFODNN7EXAMPLE"
+# Built in two parts: GitHub secret scanning reports the whole string as a leak.
+AWS_TEMP_ID = "ASIA" + AWS_ID[4:]
 AWS_SECRET = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 
 
@@ -26,7 +28,9 @@ class TestRedactSecrets:
         assert REDACTED in out
 
     def test_aws_temporary_key_id(self):
-        assert "ASIAIOSFODNN7EXAMPLE" not in redact_secrets("ASIAIOSFODNN7EXAMPLE")
+        out = redact_secrets(f"key is {AWS_TEMP_ID} ok")
+        assert AWS_TEMP_ID not in out
+        assert REDACTED in out
 
     def test_inline_env_assignment_keeps_name(self):
         cmd = f"AWS_ACCESS_KEY_ID={AWS_ID} AWS_SECRET_ACCESS_KEY={AWS_SECRET} aws s3 ls"
