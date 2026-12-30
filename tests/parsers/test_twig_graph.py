@@ -38,9 +38,3 @@ def test_extends_parent_is_resolved_to_real_file():
     for info in result["templates"].values():
         if info["extends"]:
             assert info["extends"].startswith("templates/"), f"extends should be rel path, got: {info['extends']}"
-
-
-def test_summary_returns_short_string():
-    s = twig_graph.summary(PROJECT_ROOT)
-    assert isinstance(s, str)
-    assert len(s) < 500

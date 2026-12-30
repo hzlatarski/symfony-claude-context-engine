@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+import capture
 import pytest
 
 
@@ -33,16 +34,16 @@ def test_raw_only_transcript_still_spawns_background_index(
     spawned = []
     extracted_from = []
 
-    monkeypatch.setattr(module, "STATE_DIR", tmp_path)
-    monkeypatch.setattr(module, "archive_transcript", lambda *_: archive)
+    monkeypatch.setattr(capture, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(capture, "archive_transcript", lambda *_: archive)
     monkeypatch.setattr(
-        module,
+        capture,
         "extract_conversation_context",
         lambda path, **_kwargs: (extracted_from.append(path) or ("", 0, 0)),
     )
-    monkeypatch.setattr(module, "load_cursor", lambda _session_id: 0)
+    monkeypatch.setattr(capture, "load_cursor", lambda _session_id: 0)
     monkeypatch.setattr(
-        module.subprocess,
+        capture.subprocess,
         "Popen",
         lambda command, **kwargs: spawned.append((command, kwargs)),
     )
@@ -156,16 +157,16 @@ def test_spawn_failure_is_nonzero_and_leaves_durable_retry(
     transcript.write_text('{"type":"user","message":"keep me"}\n', encoding="utf-8")
     archive = tmp_path / "archive.jsonl"
     archive.write_bytes(transcript.read_bytes())
-    monkeypatch.setattr(module, "STATE_DIR", tmp_path)
-    monkeypatch.setattr(module, "archive_transcript", lambda *_: archive)
+    monkeypatch.setattr(capture, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(capture, "archive_transcript", lambda *_: archive)
     monkeypatch.setattr(
-        module,
+        capture,
         "extract_conversation_context",
         lambda *_args, **_kwargs: ("USER: keep me", 1, 1),
     )
-    monkeypatch.setattr(module, "load_cursor", lambda _session_id: 0)
+    monkeypatch.setattr(capture, "load_cursor", lambda _session_id: 0)
     monkeypatch.setattr(
-        module.subprocess,
+        capture.subprocess,
         "Popen",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("spawn failed")),
     )
@@ -202,16 +203,16 @@ def test_untrusted_session_id_cannot_escape_state_directory(
     archive = tmp_path / "archive.jsonl"
     archive.write_bytes(transcript.read_bytes())
     commands = []
-    monkeypatch.setattr(module, "STATE_DIR", tmp_path)
-    monkeypatch.setattr(module, "archive_transcript", lambda *_: archive)
+    monkeypatch.setattr(capture, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(capture, "archive_transcript", lambda *_: archive)
     monkeypatch.setattr(
-        module,
+        capture,
         "extract_conversation_context",
         lambda *_args, **_kwargs: ("USER: keep me", 1, 1),
     )
-    monkeypatch.setattr(module, "load_cursor", lambda _session_id: 0)
+    monkeypatch.setattr(capture, "load_cursor", lambda _session_id: 0)
     monkeypatch.setattr(
-        module.subprocess,
+        capture.subprocess,
         "Popen",
         lambda command, **_kwargs: commands.append(command),
     )

@@ -71,7 +71,7 @@ def _capture_run(monkeypatch, module, on_run=None) -> dict:
         return subprocess.CompletedProcess(args=cmd, returncode=1,
                                            stdout="", stderr="stop")
 
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     return seen
 
 
@@ -115,10 +115,8 @@ def test_compile_runs_claude_with_least_privilege(tmp_path, monkeypatch) -> None
     monkeypatch.setattr(compiler, "AGENTS_FILE", agents)
     monkeypatch.setattr(compiler, "CONCEPTS_DIR", tmp_path / "concepts")
     monkeypatch.setattr(compiler, "CONNECTIONS_DIR", tmp_path / "connections")
-    monkeypatch.setattr(compiler, "COMPILED_TRUTH_FILE", tmp_path / "truth.md")
     monkeypatch.setattr(compiler, "KNOWLEDGE_DIR", tmp_path)
     monkeypatch.setattr(compiler, "update_state", lambda _m: None)
-    monkeypatch.setattr(compiler, "read_wiki_index", lambda *, compact=False: "")
     monkeypatch.setattr(compiler.dedup, "similar_to_text", lambda *_a, **_k: [])
     monkeypatch.setattr(compiler.dedup, "format_preflight_block", lambda *_a, **_k: "")
     monkeypatch.setattr(compiler, "_record_compile_failure", lambda *_a, **_k: None)
@@ -134,13 +132,16 @@ def test_compile_runs_claude_with_least_privilege(tmp_path, monkeypatch) -> None
 
 
 def test_both_call_sites_share_one_flag_set() -> None:
-    """No duplicated tool lists: both scripts go through the one helper."""
+    """No duplicated command lines: both scripts go through kb_writer.run_agent."""
     for script in ("ingest.py", "compile.py"):
         text = (SCRIPTS / script).read_text(encoding="utf-8")
-        assert "compiler_agent_permission_args(" in text
-        assert "cwd=compiler_agent_cwd(KNOWLEDGE_DIR)" in text
+        assert "run_agent(prompt, MODEL_" in text
+        assert "subprocess" not in text
         assert "--dangerously-skip-permissions" not in text
-        assert '"--tools"' not in text
+    shared = (SCRIPTS / "kb_writer.py").read_text(encoding="utf-8")
+    assert "compiler_agent_permission_args()" in shared
+    assert "cwd=compiler_agent_cwd(knowledge_dir)" in shared
+    assert "--dangerously-skip-permissions" not in shared
 
 
 def test_flag_set_is_a_constant_with_no_host_path(monkeypatch, tmp_path) -> None:
@@ -203,7 +204,7 @@ def test_agent_cwd_refusal_is_a_normal_failure(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(ingest.dedup, "similar_to_text", lambda *a, **k: [])
     monkeypatch.setattr(ingest.dedup, "format_preflight_block", lambda *a, **k: "")
     calls = []
-    monkeypatch.setattr(ingest.subprocess, "run", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(a))
     source = tmp_path / "doc.md"
     source.write_text("# doc", encoding="utf-8")
     group = utils.SourceGroup(id="docs", type="markdown", include=[], exclude=[],
@@ -227,7 +228,6 @@ def _prompt_for(module_name: str, tmp_path: Path, monkeypatch) -> tuple[str, Pat
     monkeypatch.setattr(module, "KNOWLEDGE_DIR", kdir)
     monkeypatch.setattr(module, "CONCEPTS_DIR", kdir / "concepts")
     monkeypatch.setattr(module, "CONNECTIONS_DIR", kdir / "connections")
-    monkeypatch.setattr(module, "COMPILED_TRUTH_FILE", kdir / "compiled-truth.md")
     monkeypatch.setattr(module, "update_state", lambda *_a, **_k: None)
     monkeypatch.setattr(module.dedup, "similar_to_text", lambda *a, **k: [])
     monkeypatch.setattr(module.dedup, "format_preflight_block", lambda *a, **k: "")
@@ -237,7 +237,7 @@ def _prompt_for(module_name: str, tmp_path: Path, monkeypatch) -> tuple[str, Pat
         seen["prompt"] = kwargs["input"]
         return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="x")
 
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     if module_name == "ingest":
         source = tmp_path / "doc.md"
         source.write_text("# a source", encoding="utf-8")
@@ -245,7 +245,6 @@ def _prompt_for(module_name: str, tmp_path: Path, monkeypatch) -> tuple[str, Pat
                                   category="research", description="test")
         asyncio.run(ingest.ingest_source_file(group, source, {"ingested_sources": {}}))
     else:
-        monkeypatch.setattr(compiler, "read_wiki_index", lambda *, compact=False: "")
         monkeypatch.setattr(compiler, "_record_compile_failure", lambda *_a, **_k: None)
         daily = kdir / "daily"
         daily.mkdir()

@@ -1,16 +1,8 @@
 """Symfony Code Intelligence MCP Server.
 
-Exposes 6 tools via FastMCP (stdio transport) for on-demand code queries:
-
-    get_codebase_overview() -> file counts, hotspots, module map
-    get_file_deps(path)     -> imports, reverse deps, routes, templates
-    get_route_map(prefix)   -> route -> controller -> service table
-    get_template_graph(t)   -> inheritance, includes, Stimulus bindings
-    get_stimulus_map(name)  -> controller <-> template links
-    get_hotspots(top_n)     -> churn-ranked files with ownership
-
-Parsers are cached in-memory with mtime-based invalidation. Git intel
-caches to knowledge/git-intel.json (HEAD-based invalidation).
+FastMCP server (stdio) for on-demand questions about the code and the unified
+knowledge graph; ``_make_server`` lists the tools. Everything is parsed from
+the files on disk and kept in memory until a file changes.
 """
 from __future__ import annotations
 
@@ -18,6 +10,7 @@ import logging
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 # Bootstrap: when Python runs this file directly (as Claude Code does via
@@ -32,10 +25,32 @@ _MEMORY_COMPILER_ROOT = _HERE.parent     # .../memory-compiler
 if str(_MEMORY_COMPILER_ROOT) not in sys.path:
     sys.path.insert(0, str(_MEMORY_COMPILER_ROOT))
 
-from scripts.parsers import PROJECT_ROOT, CODE_ROOT, CODE_PREFIX, to_code_rel, php_graph, route_map, twig_graph, stimulus_map, git_intel, call_graph, messenger_map
-from scripts import unified_graph
-from scripts import entities
-from scripts import parent_watchdog, mermaid_render
+from scripts import (
+    communities,
+    config,
+    entities,
+    mermaid_render,
+    merge_risk,
+    parent_watchdog,
+    salience,
+    unified_graph,
+)
+from scripts.config import KNOWLEDGE_DIR
+from scripts.parsers import (
+    CODE_PREFIX,
+    CODE_ROOT,
+    PROJECT_ROOT,
+    FileMemo,
+    call_graph,
+    git_intel,
+    messenger_map,
+    php_graph,
+    route_map,
+    scan_files,
+    stimulus_map,
+    to_code_rel,
+    twig_graph,
+)
 
 log = logging.getLogger("mcp_server")
 
@@ -46,72 +61,63 @@ log = logging.getLogger("mcp_server")
 
 
 class ParseCache:
-    """In-memory parser cache invalidated by file mtime changes.
-
-    Each parser has a scan-root + glob pattern. We take max(mtime) over all
-    matched files and compare to the stored mtime. Cheap (~100ms for
-    hundreds of files) since os.stat is fast.
-    """
+    """Parsed views of the project. Each is rebuilt when a file it reads changed."""
 
     def __init__(self) -> None:
-        self._php_cache: dict | None = None
-        self._php_mtime: float = 0.0
-        self._route_cache: dict | None = None
-        self._route_mtime: float = 0.0
-        self._twig_cache: dict | None = None
-        self._twig_mtime: float = 0.0
-        self._stim_cache: dict | None = None
-        self._stim_mtime: float = 0.0
-        self._call_graph_cache: dict | None = None
-        self._call_graph_mtime: float = 0.0
-        self._messenger_cache: dict | None = None
-        self._messenger_mtime: float = 0.0
-        self._unified_graph_cache: dict | None = None
-        self._unified_graph_signature: tuple = ()
+        self._entries: dict[str, tuple[object, dict]] = {}
 
-    @staticmethod
-    def _max_mtime(paths) -> float:
-        try:
-            return max((p.stat().st_mtime for p in paths), default=0.0)
-        except OSError:
-            return 0.0
+    def _entry(self, name: str, signature: object, build) -> tuple[object, dict]:
+        """The view with the signature it was built for."""
+        entry = self._entries.get(name)
+        if entry is None or entry[0] != signature:
+            log.info("Rebuilding the %s", name)
+            failures = FileMemo.read_failures
+            entry = (signature, build())
+            if FileMemo.read_failures != failures:
+                # Serve it, but build again on the next call: the file that was
+                # locked just now does not change, so nothing else would.
+                log.warning("The %s lacks a file that could not be read", name)
+                return (object(), entry[1])
+            self._entries[name] = entry
+        return entry
+
+    def _get(self, name: str, signature: object, build) -> dict:
+        return self._entry(name, signature, build)[1]
 
     def get_php_graph(self) -> dict:
-        current = self._max_mtime((CODE_ROOT / "src").rglob("*.php"))
-        if self._php_cache is None or current != self._php_mtime:
-            log.info("Rebuilding PHP graph cache (mtime %s -> %s)", self._php_mtime, current)
-            self._php_cache = php_graph.parse(CODE_ROOT)
-            self._php_mtime = current
-        return self._php_cache
+        return self._get(
+            "PHP graph",
+            scan_files(CODE_ROOT / "src", ".php"),
+            lambda: php_graph.parse(CODE_ROOT),
+        )
 
     def get_route_map(self) -> dict:
-        current = self._max_mtime((CODE_ROOT / "src" / "Controller").rglob("*.php"))
-        if self._route_cache is None or current != self._route_mtime:
-            log.info("Rebuilding route map cache")
-            self._route_cache = route_map.parse(CODE_ROOT)
-            self._route_mtime = current
-        return self._route_cache
+        return self._get(
+            "route map",
+            scan_files(CODE_ROOT / "src" / "Controller", ".php"),
+            lambda: route_map.parse(CODE_ROOT),
+        )
 
     def get_twig_graph(self) -> dict:
-        current = self._max_mtime((CODE_ROOT / "templates").rglob("*.twig"))
-        if self._twig_cache is None or current != self._twig_mtime:
-            log.info("Rebuilding Twig graph cache")
-            self._twig_cache = twig_graph.parse(CODE_ROOT)
-            self._twig_mtime = current
-        return self._twig_cache
+        return self._get(
+            "Twig graph",
+            scan_files(CODE_ROOT / "templates", ".twig"),
+            lambda: twig_graph.parse(CODE_ROOT),
+        )
 
     def get_stimulus_map(self) -> dict:
-        stim_mtime = self._max_mtime((CODE_ROOT / "assets" / "controllers").glob("*_controller.js"))
-        twig_mtime = self._max_mtime((CODE_ROOT / "templates").rglob("*.twig"))
-        current = max(stim_mtime, twig_mtime)
-        if self._stim_cache is None or current != self._stim_mtime:
-            log.info("Rebuilding Stimulus map cache")
-            self._stim_cache = stimulus_map.parse(CODE_ROOT)
-            self._stim_mtime = current
-        return self._stim_cache
+        controllers = scan_files(
+            CODE_ROOT / "assets" / "controllers", "_controller.js", recursive=False,
+        )
+        templates = scan_files(CODE_ROOT / "templates", ".twig")
+        return self._get(
+            "Stimulus map",
+            (controllers, templates),
+            lambda: stimulus_map.parse(CODE_ROOT, self.get_twig_graph()),
+        )
 
     def get_git_intel(self) -> dict:
-        intel = git_intel.load_or_parse(PROJECT_ROOT)
+        intel = git_intel.load_or_parse(PROJECT_ROOT, log_file=config.CACHE_DIR / "git-log.txt")
         if not CODE_PREFIX:
             return intel
         # git paths are repo-relative ("app/src/X.php"); graph keys are
@@ -127,63 +133,53 @@ class ParseCache:
         return {**intel, "hotspots": hotspots}
 
     def get_messenger_map(self) -> dict:
-        current = self._max_mtime((CODE_ROOT / "src").rglob("*.php"))
-        if self._messenger_cache is None or current != self._messenger_mtime:
-            log.info("Rebuilding messenger map cache")
-            self._messenger_cache = messenger_map.parse(CODE_ROOT)
-            self._messenger_mtime = current
-        return self._messenger_cache
+        return self._get(
+            "messenger map",
+            scan_files(CODE_ROOT / "src", ".php"),
+            lambda: messenger_map.parse(CODE_ROOT),
+        )
 
     def get_call_graph(self) -> dict:
-        # Both PHP and Stimulus JS files affect the graph — invalidate on either.
-        php_mtime = self._max_mtime((CODE_ROOT / "src").rglob("*.php"))
-        js_mtime = self._max_mtime((CODE_ROOT / "assets" / "controllers").rglob("*_controller.js"))
-        current = max(php_mtime, js_mtime)
-        if self._call_graph_cache is None or current != self._call_graph_mtime:
-            log.info("Rebuilding call graph cache")
+        return self._call_graph_entry()[1]
+
+    def _call_graph_entry(self) -> tuple[object, dict]:
+        def build() -> dict:
             graph = call_graph.parse(CODE_ROOT)
-            # Resolve JS fetch placeholders to PHP controller symbols using the
-            # current route map. Must run inside the cache so trace_route /
-            # impact_of_change consumers see crossed-boundary edges.
+            # Resolve JS fetch placeholders to PHP controller symbols, so
+            # trace_route and impact_of_change see edges across that boundary.
             call_graph.resolve_fetch_edges(graph, self.get_route_map())
-            self._call_graph_cache = graph
-            self._call_graph_mtime = current
-        return self._call_graph_cache
+            return graph
+
+        return self._entry(
+            "call graph",
+            (
+                scan_files(CODE_ROOT / "src", ".php"),
+                scan_files(CODE_ROOT / "assets" / "controllers", "_controller.js"),
+            ),
+            build,
+        )
 
     def get_unified_graph(self) -> dict:
-        """Cache the unified knowledge graph.
+        """Articles + call graph + co-access pairs, fused by ``unified_graph``."""
+        graph_signature, graph = self._call_graph_entry()
+        signature = (
+            graph_signature,
+            [
+                scan_files(KNOWLEDGE_DIR / name, ".md", recursive=False)
+                for name in unified_graph.ARTICLE_DIRS
+            ],
+            scan_files(KNOWLEDGE_DIR, "coaccess.json", recursive=False),
+        )
+        return self._get(
+            "unified knowledge graph",
+            signature,
+            lambda: unified_graph.build(call_graph=graph, knowledge_root=KNOWLEDGE_DIR),
+        )
 
-        Invalidates when the call graph, any article markdown file in
-        ``knowledge/{concepts,connections,qa}/``, OR the co-access store
-        (``knowledge/coaccess.json``) changes. The co-access store feeds Pass 3
-        of ``unified_graph.build`` (usage-based ``co_access`` edges); without it
-        in the signature a freshly recorded edge would never appear until an
-        unrelated code/article change forced a rebuild. Signature is
-        ``(call_graph_mtime, articles_mtime, coaccess_mtime)`` — recomputing the
-        unified graph is cheap (single linear pass + dict copy) so we don't need
-        a finer-grained dirty-set protocol.
-        """
-        from scripts.config import KNOWLEDGE_DIR
-
-        call_graph = self.get_call_graph()  # ensures cache + freshness
-        article_mtime = 0.0
-        for sub in ("concepts", "connections", "qa"):
-            root = KNOWLEDGE_DIR / sub
-            if root.exists():
-                article_mtime = max(article_mtime, self._max_mtime(root.glob("*.md")))
-
-        coaccess_file = KNOWLEDGE_DIR / "coaccess.json"
-        coaccess_mtime = coaccess_file.stat().st_mtime if coaccess_file.exists() else 0.0
-
-        signature = (self._call_graph_mtime, article_mtime, coaccess_mtime)
-        if self._unified_graph_cache is None or signature != self._unified_graph_signature:
-            log.info("Rebuilding unified knowledge graph cache")
-            self._unified_graph_cache = unified_graph.build(
-                call_graph=call_graph,
-                knowledge_root=KNOWLEDGE_DIR,
-            )
-            self._unified_graph_signature = signature
-        return self._unified_graph_cache
+    def get_communities(self, min_size: int = 2) -> list[dict]:
+        return communities.load_or_compute(
+            self.get_unified_graph(), cache_path=config.CACHE_DIR / "communities.json", min_size=min_size,
+        )
 
 
 _cache = ParseCache()
@@ -192,6 +188,24 @@ _cache = ParseCache()
 # -----------------------------------------------------------------------------
 # Tool implementations (pure Python, testable without MCP stack)
 # -----------------------------------------------------------------------------
+
+
+def _methods(route: dict) -> str:
+    return ",".join(route["methods"]) or "ANY"
+
+
+def _match_route(path: str, method: str | None = None) -> tuple[dict | None, list[dict]]:
+    """The action that serves ``method path``, and every action at ``path``."""
+    at_path = [r for r in _cache.get_route_map()["routes"] if r["path"] == path]
+    if method is None:
+        return (at_path[0] if at_path else None), at_path
+    serving = (r for r in at_path if not r["methods"] or method in r["methods"])
+    return next(serving, None), at_path
+
+
+def _safe_ref(ref: str) -> bool:
+    """False for a "ref" that git would read as an option (``--output=...``)."""
+    return bool(ref) and not ref.startswith("-")
 
 
 def _build_codebase_overview() -> str:
@@ -302,13 +316,13 @@ def _file_deps_php(file_path: str) -> str:
     # If it's a controller, show routes it handles
     if node["type"] == "controller":
         controller_routes = [
-            (p, r) for p, r in routes["routes"].items() if r["file"] == file_path
+            r for r in routes["routes"] if r["file"] == file_path
         ]
         if controller_routes:
             lines.append("")
             lines.append("## Routes Handled")
-            for p, r in controller_routes:
-                lines.append(f"- `{p}` ({','.join(r['methods'])}) -> `{r['action']}()`"
+            for r in controller_routes:
+                lines.append(f"- `{r['path']}` ({_methods(r)}) -> `{r['action']}()`"
                              + (f" -> `{r['template']}`" if r['template'] else ""))
 
     # Git intel: hotspot info + co-change partners
@@ -333,8 +347,8 @@ def _file_deps_php(file_path: str) -> str:
     # this per-file view stays cheap.
     rationale_rows: list[tuple[int, str, str]] = []
     try:
-        abs_path = CODE_ROOT / file_path
-        syms, _edges, classes = call_graph._parse_file(abs_path, file_path)
+        source = (CODE_ROOT / file_path).read_bytes()
+        syms, _edges, classes = call_graph.parse_php(source, file_path)
         for info in list(syms.values()) + list(classes.values()):
             for n in info.get("rationale", []):
                 rationale_rows.append((n.get("line", 0), n.get("tag", ""), n.get("text", "")))
@@ -359,7 +373,7 @@ def _file_deps_twig(file_path: str) -> str:
 
     # Find controllers that render this template
     rendered_by = [
-        (p, r) for p, r in routes["routes"].items() if r["template"] == file_path.removeprefix("templates/")
+        r for r in routes["routes"] if r["template"] == file_path.removeprefix("templates/")
     ]
 
     lines = [f"# {file_path}"]
@@ -378,8 +392,8 @@ def _file_deps_twig(file_path: str) -> str:
     if rendered_by:
         lines.append("")
         lines.append("## Rendered By")
-        for p, r in rendered_by:
-            lines.append(f"- {r['file']}::{r['action']} (route `{p}`)")
+        for r in rendered_by:
+            lines.append(f"- {r['file']}::{r['action']} (route `{r['path']}`)")
     return "\n".join(lines)
 
 
@@ -579,10 +593,7 @@ def _build_file_api(file_path: str) -> str:
 
 def _build_route_map(prefix: str = "") -> str:
     routes = _cache.get_route_map()
-    filtered = {
-        p: r for p, r in routes["routes"].items()
-        if not prefix or p.startswith(prefix)
-    }
+    filtered = [r for r in routes["routes"] if r["path"].startswith(prefix)]
     if not filtered:
         return f"No routes match prefix: {prefix}"
 
@@ -592,13 +603,11 @@ def _build_route_map(prefix: str = "") -> str:
         "| Method | Path | Controller::action | Template | Services |",
         "|---|---|---|---|---|",
     ]
-    for p in sorted(filtered):
-        r = filtered[p]
-        methods = ",".join(r["methods"])
+    for r in sorted(filtered, key=lambda r: (r["path"], r["methods"])):
         ctrl_short = r["controller"].split("\\")[-1]
         template = r["template"] or "-"
         services = ", ".join(r["services"][:4]) or "-"
-        lines.append(f"| {methods} | `{p}` | {ctrl_short}::{r['action']} | {template} | {services} |")
+        lines.append(f"| {_methods(r)} | `{r['path']}` | {ctrl_short}::{r['action']} | {template} | {services} |")
     return "\n".join(lines)
 
 
@@ -703,17 +712,13 @@ def _build_trace_route(
     fenced block instead of an indented bullet list — easier to read once
     branching exceeds 2-3 levels.
     """
-    routes = _cache.get_route_map()
-    route_entry = routes["routes"].get(path)
-    if route_entry is None:
-        return f"No route found at path: `{path}`"
-
     method = method.upper()
-    if route_entry["methods"] and method not in route_entry["methods"]:
-        return (
-            f"Route `{path}` does not handle `{method}` "
-            f"(handles: {', '.join(route_entry['methods'])})"
-        )
+    route_entry, at_path = _match_route(path, method)
+    if not at_path:
+        return f"No route found at path: `{path}`"
+    if route_entry is None:
+        handled = ", ".join(m for r in at_path for m in r["methods"])
+        return f"Route `{path}` does not handle `{method}` (handles: {handled})"
 
     from_id = f"{route_entry['controller']}::{route_entry['action']}"
     graph = _cache.get_call_graph()
@@ -761,8 +766,8 @@ def _render_trace_node(
 
     A ``missing=True`` flag (target not in local symbol table — vendor or
     inherited from a vendor base class) is conveyed by the FQCN itself, so
-    we don't add a noisy marker. ``truncated="cycle"`` IS marked because
-    the reader cannot otherwise tell why the subtree ends.
+    we don't add a noisy marker. ``truncated`` IS marked because the reader
+    cannot otherwise tell why the subtree ends.
     """
     prefix = "  " * indent + "- "
     if is_root:
@@ -771,7 +776,10 @@ def _render_trace_node(
         kind = node.get("kind", "call")
         confidence = node.get("confidence")
         evidence = node.get("evidence", "")
-        marker_text = " _(cycle)_" if node.get("truncated") == "cycle" else ""
+        marker_text = {
+            "cycle": " _(cycle)_",
+            "repeat": " _(expanded elsewhere in this tree)_",
+        }.get(node.get("truncated", ""), "")
         conf_text = f" c={confidence}" if confidence is not None else ""
         ev_text = f" :: `{evidence}`" if evidence else ""
         kind_tag = f"[{kind}]"
@@ -801,18 +809,17 @@ def _render_trace_node(
         )
 
 
-def _run_git_diff(since_ref: str, file: str | None = None) -> str:
+def _run_git_diff(since_ref: str, file: str | None = None) -> str | None:
     """Run ``git diff -U0 --relative <since_ref> [-- <file>]`` in CODE_ROOT.
 
     ``--relative`` makes diff paths CODE_ROOT-relative so they match the
     call-graph keys when the app lives in a subfolder.
 
-    Returns raw stdout. Empty string if diff produces no output or git
-    fails — caller handles 'no changes' as an empty-string case.
+    Returns raw stdout, or None if git fails (an unknown ref, not a repo).
     """
-    cmd = ["git", "diff", "-U0", "--relative", since_ref]
+    cmd = ["git", "diff", "-U0", "--relative", since_ref, "--"]
     if file:
-        cmd += ["--", to_code_rel(file)]
+        cmd.append(to_code_rel(file))
     try:
         return subprocess.check_output(
             cmd,
@@ -820,8 +827,8 @@ def _run_git_diff(since_ref: str, file: str | None = None) -> str:
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
         ).decode("utf-8", errors="replace")
-    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
-        return ""
+    except (subprocess.CalledProcessError, OSError):
+        return None
 
 
 def _git_lines(args: list[str]) -> list[str]:
@@ -849,44 +856,28 @@ def _git_lines(args: list[str]) -> list[str]:
 _MERGE_RISK_SKIP_PREFIXES = ("backup/", "archive/", "wip/", "tmp/")
 
 
-def _branches_ahead_of(base: str, max_branches: int) -> list[str]:
-    """Local branches (excluding ``base`` + noise prefixes) ahead of ``base``."""
-    all_branches = _git_lines(["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
-    ahead: list[str] = []
-    for b in all_branches:
-        if b == base or b.startswith(_MERGE_RISK_SKIP_PREFIXES):
-            continue
-        cnt = _git_lines(["rev-list", "--count", f"{base}..{b}"])
-        if cnt and cnt[0].isdigit() and int(cnt[0]) > 0:
-            ahead.append(b)
-        if len(ahead) >= max_branches:
-            break
-    return ahead
+def _branches_ahead_of(base: str) -> list[str]:
+    """Local branches with commits ``base`` lacks, most recent first, without noise prefixes."""
+    ahead = _git_lines([
+        "for-each-ref", f"--no-merged={base}", "--sort=-committerdate",
+        "--format=%(refname:short)", "refs/heads/",
+    ])
+    return [b for b in ahead if b != base and not b.startswith(_MERGE_RISK_SKIP_PREFIXES)]
 
 
 def _branch_ancestry(branches: list[str]) -> set[tuple[str, str]]:
-    """Return ``{(ancestor, descendant)}`` for every ordered pair that is one.
-
-    Uses ``git merge-base --is-ancestor a b`` (exit 0 ⇒ a is an ancestor of
-    b). O(n²) subprocesses, but ``branches`` is capped small (≤ max_branches).
-    """
+    """Return ``{(ancestor, descendant)}`` for every ordered pair that is one."""
     pairs: set[tuple[str, str]] = set()
-    for a in branches:
-        for b in branches:
-            if a == b:
-                continue
-            try:
-                rc = subprocess.call(
-                    ["git", "merge-base", "--is-ancestor", a, b],
-                    cwd=str(PROJECT_ROOT),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
-                )
-            except (FileNotFoundError, OSError):
-                return set()
-            if rc == 0:
-                pairs.add((a, b))
+    commits = {b: _git_lines(["rev-parse", "--verify", f"{b}^{{commit}}"]) for b in branches}
+    for descendant in branches:
+        # Any ref that points at the ancestor's commit proves it is contained.
+        contained = set(_git_lines([
+            "for-each-ref", f"--merged={descendant}", "--format=%(objectname)",
+            "refs/heads/", "refs/remotes/",
+        ]))
+        for ancestor in branches:
+            if ancestor != descendant and commits[ancestor] and commits[ancestor][0] in contained:
+                pairs.add((ancestor, descendant))
     return pairs
 
 
@@ -985,20 +976,15 @@ def _build_merge_order_risk(
     changed files into unified-graph communities, and reports direct file
     conflicts + community-overlap coupling risk.
     """
-    from scripts import communities as _comm, merge_risk
-    from scripts.config import KNOWLEDGE_DIR
-
-    graph = _cache.get_unified_graph()
-    # min_size=2 so even small clusters participate (same partition as
-    # find_community), maximizing overlap detection.
-    cache_path = KNOWLEDGE_DIR / "communities.min2.json"
-    clusters = _comm.load_or_compute(graph, cache_path=cache_path, min_size=2)
-    node_community = merge_risk.build_node_community_map(clusters)
-
+    unsafe = [ref for ref in (base, *(branches or [])) if not _safe_ref(ref)]
+    if unsafe:
+        return f"Not a git branch: {', '.join(f'`{ref}`' for ref in unsafe)}"
     if branches is None:
-        branches = _branches_ahead_of(base, max_branches)
+        branches = _branches_ahead_of(base)
     else:
-        branches = [b for b in branches if b != base][:max_branches]
+        branches = [b for b in branches if b != base]
+    left_out = branches[max_branches:]
+    branches = branches[:max_branches]
 
     if not branches:
         return (
@@ -1015,8 +1001,17 @@ def _build_merge_order_risk(
     # a child's diff as a conflict.
     ancestry = _branch_ancestry(branches)
 
+    node_community = merge_risk.build_node_community_map(_cache.get_communities())
     result = merge_risk.compute(branch_files, node_community, ancestry=ancestry)
-    return merge_risk.render(result, base)
+    report = merge_risk.render(result, base)
+    if left_out:
+        report += (
+            f"\n\n_Compared {len(branches)} branches; {len(left_out)} more were left out: "
+            + ", ".join(f"`{b}`" for b in left_out[:20])
+            + (" …" if len(left_out) > 20 else "")
+            + ". Pass `branches` to compare those._"
+        )
+    return report
 
 
 def _build_impact_of_change(
@@ -1034,7 +1029,11 @@ def _build_impact_of_change(
         4. Match upstream callers against the route map → affected routes.
         5. Score each route by (changed-symbols-reached × hotspot-multiplier).
     """
+    if not _safe_ref(since_ref):
+        return f"# Impact of change\n\n`{since_ref}` is not a git ref."
     diff_text = _run_git_diff(since_ref, file)
+    if diff_text is None:
+        return f"# Impact of change\n\ngit cannot compare the working tree with `{since_ref}`. Does that ref exist?"
     if not diff_text.strip():
         return f"# Impact of change\n\nNo changes between working tree and `{since_ref}`."
 
@@ -1059,21 +1058,25 @@ def _build_impact_of_change(
     # Index controller actions by symbol_id so reverse-walked callers can
     # be matched back to their public route.
     routes = _cache.get_route_map()
-    route_by_action_symbol: dict[str, list[tuple[str, dict]]] = {}
-    for path, route in routes["routes"].items():
+    route_by_action_symbol: dict[str, list[dict]] = {}
+    for route in routes["routes"]:
         action_symbol = f"{route['controller']}::{route['action']}"
-        route_by_action_symbol.setdefault(action_symbol, []).append((path, route))
+        route_by_action_symbol.setdefault(action_symbol, []).append(route)
 
     # For each changed symbol, walk upstream. Two views of the result:
     #   - HTTP route matches (controller action symbols matched against route map)
     #   - Stimulus frontend matches (any caller with `js:` prefix)
-    affected: dict[str, dict] = {}  # path -> {route, reaches: [{symbol, depth}]}
+    affected: dict[tuple[str, str], dict] = {}  # (path, action) -> {route, reaches: [{symbol, depth}]}
     js_reaches: dict[str, list[dict]] = {}  # js_symbol -> [{symbol, depth}]
-    for changed_symbol in changed:
-        callers = call_graph.reverse_callers(graph, changed_symbol, max_depth=max_depth)
-        for caller in callers:
-            for path, route in route_by_action_symbol.get(caller["symbol"], []):
-                entry = affected.setdefault(path, {"route": route, "reaches": []})
+    callers_of = call_graph.callers_index(graph)
+    for changed_symbol in sorted(changed):
+        callers = call_graph.reverse_callers(graph, changed_symbol, max_depth, callers_of)
+        # Depth 0: the changed method can be a controller action itself.
+        for caller in [{"symbol": changed_symbol, "depth": 0}, *callers]:
+            for route in route_by_action_symbol.get(caller["symbol"], []):
+                entry = affected.setdefault(
+                    (route["path"], caller["symbol"]), {"route": route, "reaches": []},
+                )
                 entry["reaches"].append({
                     "symbol": changed_symbol,
                     "depth": caller["depth"],
@@ -1093,7 +1096,11 @@ def _build_impact_of_change(
             risk += (1.0 / max(reach["depth"], 1)) * multiplier
         entry["risk"] = round(risk, 2)
 
-    sorted_routes = sorted(affected.items(), key=lambda kv: kv[1]["risk"], reverse=True)
+    sorted_routes = sorted(
+        ((info["route"]["path"], info) for info in affected.values()),
+        key=lambda item: item[1]["risk"],
+        reverse=True,
+    )
 
     if output_format == "mermaid":
         body = mermaid_render.render_impact_graph(
@@ -1126,7 +1133,7 @@ def _build_impact_of_change(
         lines.append("## Affected routes (sorted by risk)")
         for path, info in sorted_routes:
             r = info["route"]
-            methods = ",".join(r["methods"])
+            methods = _methods(r)
             ctrl_short = r["controller"].rsplit("\\", 1)[-1]
             lines.append(
                 f"- **{methods} `{path}`** -> `{ctrl_short}::{r['action']}` "
@@ -1664,12 +1671,8 @@ def _build_neighborhood(
 
 def _build_communities(min_size: int = 3, top_n: int = 10) -> str:
     """Render the top-N largest semantic communities as markdown."""
-    from scripts import communities as _comm
-    from scripts.config import KNOWLEDGE_DIR
-
     graph = _cache.get_unified_graph()
-    cache_path = KNOWLEDGE_DIR / f"communities.min{min_size}.json"
-    clusters = _comm.load_or_compute(graph, cache_path=cache_path, min_size=min_size)
+    clusters = _cache.get_communities(min_size)
     if not clusters:
         return "No communities found (graph too small or fully disconnected)."
 
@@ -1691,14 +1694,12 @@ def _build_communities(min_size: int = 3, top_n: int = 10) -> str:
 
 def _build_salience(kind: str = "all", top_n: int = 10, scope: str = "all") -> str:
     """Render the graph salience report, or one section of it."""
-    from scripts import salience as _sal
-    from scripts.config import KNOWLEDGE_DIR
-
-    graph = _cache.get_unified_graph()
-    report = _sal.load_or_compute(graph, cache_path=KNOWLEDGE_DIR / "salience.json")
+    report = salience.load_or_compute(
+        _cache.get_unified_graph(), cache_path=config.CACHE_DIR / "salience.json",
+    )
 
     if kind == "all":
-        return _sal.render(report, top_n=top_n, scope=scope)
+        return salience.render(report, top_n=top_n, scope=scope)
 
     valid = ("hubs", "brokers", "bridges", "orphans")
     if kind not in valid:
@@ -1706,7 +1707,7 @@ def _build_salience(kind: str = "all", top_n: int = 10, scope: str = "all") -> s
 
     # Render the full report, then keep only the requested section. Cheaper
     # than a second renderer and guarantees the two can never drift.
-    full = _sal.render(report, top_n=top_n, scope=scope)
+    full = salience.render(report, top_n=top_n, scope=scope)
     heading_starts = {
         "hubs": "## Hubs", "brokers": "## Brokers",
         "bridges": "## Bridges", "orphans": "## Orphans",
@@ -1810,22 +1811,16 @@ def _build_find_entity(query: str, entity_type: str | None = None) -> str:
     return "\n".join(lines)
 
 
+_MAX_SIBLINGS = 80
+
+
 def _build_find_community(node_id: str) -> str:
     """Report which community a given node belongs to + sibling members."""
-    from scripts import communities as _comm
-    from scripts.config import KNOWLEDGE_DIR
-
     graph = _cache.get_unified_graph()
     if node_id not in graph["nodes"]:
         return f"Node not found in unified graph: `{node_id}`"
 
-    # min_size=2 (detect()'s default) so a lookup sees every community,
-    # including small ones get_communities() filters out. Distinct cache
-    # file per min_size — no thrash against get_communities(min_size=3).
-    min_size = 2
-    cache_path = KNOWLEDGE_DIR / f"communities.min{min_size}.json"
-    clusters = _comm.load_or_compute(graph, cache_path=cache_path, min_size=min_size)
-    for c in clusters:
+    for c in _cache.get_communities():
         if node_id in c["members"]:
             lines = [
                 f"# `{node_id}`",
@@ -1835,11 +1830,16 @@ def _build_find_community(node_id: str) -> str:
                 "",
                 "## Sibling members",
             ]
-            for nid in c["members"]:
-                if nid == node_id:
-                    continue
+            # Best-connected first: a community can have hundreds of members.
+            degree = Counter(end for e in graph["edges"] for end in (e["from"], e["to"]))
+            siblings = sorted(
+                (nid for nid in c["members"] if nid != node_id), key=lambda nid: (-degree[nid], nid),
+            )
+            for nid in siblings[:_MAX_SIBLINGS]:
                 label = graph["nodes"].get(nid, {}).get("label", "")
                 lines.append(f"- `{nid}` — {label}")
+            if len(siblings) > _MAX_SIBLINGS:
+                lines.append(f"- … and {len(siblings) - _MAX_SIBLINGS} less connected members")
             return "\n".join(lines)
     return f"`{node_id}` is not in any community (likely singleton — below min_size)."
 
@@ -2050,30 +2050,35 @@ def _build_explore(target: str, max_depth: int = 4) -> str:
 
     if kind == "route":
         method, path = rest
-        routes = _cache.get_route_map()
-        entry = routes["routes"].get(path)
-        if entry is None:
+        entry, at_path = _match_route(path, method)
+        if not at_path:
             return (
                 f"# Explore (route)\n\nNo route found at path `{path}`. "
                 "Check the exact Symfony path, or call `get_route_map(prefix)` "
                 "to list candidates."
             )
-        if method is None:
-            method = entry["methods"][0] if entry["methods"] else "GET"
-        elif entry["methods"] and method not in entry["methods"]:
+        if entry is None:
             # Reject the verb up front — otherwise the success header names a
             # controller the trace then says does not handle this method.
             return (
                 f"# Explore: `{method} {path}` (detected: route)\n\n"
                 f"Route `{path}` does not handle `{method}` — it handles "
-                f"{', '.join(entry['methods'])}. Re-run `explore` with one of those verbs."
+                f"{', '.join(m for r in at_path for m in r['methods'])}. "
+                "Re-run `explore` with one of those verbs."
             )
+        if method is None:
+            method = entry["methods"][0] if entry["methods"] else "GET"
 
         header = (
             f"# Explore: `{method} {path}` (detected: route)\n\n"
             f"Controller `{entry['controller']}::{entry['action']}` "
             f"— `{entry['file']}`\n"
         )
+        others = [r for r in at_path if r is not entry]
+        if others:
+            header += "Other actions at this path: " + ", ".join(
+                f"`{_methods(r)}` → `{r['action']}`" for r in others
+            ) + "\n"
         trace = _build_trace_route(method, path, max_depth=max_depth)
         related = _related_articles_section([f"file:{entry['file']}"])
         return f"{header}\n{trace}\n\n{related}"
@@ -2302,15 +2307,14 @@ def _make_server():
         8 sample members.
 
         ``min_size`` filters out tiny clusters (default 3); ``top_n`` caps the
-        result count (default 10). The cache lives at
-        ``knowledge/communities.json`` and is invalidated automatically when
-        the underlying graph changes.
+        result count (default 10). The partition is cached and recomputed
+        when the underlying graph changes.
         """
         return _build_communities(min_size, top_n)
 
     @server.tool()
     def find_community(node_id: str) -> str:
-        """Find the semantic community a given node belongs to + list its siblings.
+        """Find the semantic community a given node belongs to + its best-connected siblings.
 
         ``node_id`` uses the same prefix convention as
         ``get_unified_neighbors`` (``article:...``, ``file:...``, ``class:...``,
@@ -2367,8 +2371,7 @@ def _make_server():
                 computed over the whole graph and only *presented* per scope —
                 an article's brokerage often runs through the code it cites.
 
-        Zero LLM cost. Cached at ``knowledge/salience.json`` and invalidated
-        automatically when the graph changes.
+        Zero LLM cost. Cached, and recomputed when the graph changes.
         """
         return _build_salience(kind, top_n, scope)
 
@@ -2495,7 +2498,8 @@ def _make_server():
             base: branch to compare against (default ``main``). Use ``master``
                 for the prod mainline in this repo if that's your target.
             branches: explicit branch names to compare. Omit to auto-detect
-                every local branch with commits ahead of ``base`` (capped 12).
+                the 12 most recently used local branches with commits ahead
+                of ``base``; the report says how many it left out.
 
         Returns:
             A markdown report: per-branch summary, direct conflicts (merge

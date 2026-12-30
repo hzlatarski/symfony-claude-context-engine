@@ -25,7 +25,7 @@ Design notes (mirrors ``retrieval_feedback`` deliberately — same guarantees):
   events decay with a 45-day half-life, so a pair that stopped co-occurring
   months ago fades below the edge floor and drops out of the graph.
 * **Zero LLM cost.** Pure file I/O and arithmetic.
-* **Atomic, loss-proof writes.** Temp-file + rename; a read-modify-write that
+* **Atomic, loss-proof writes** (``json_store``): a locked read-modify-write that
   refuses to clobber an unreadable store and sidelines a corrupt one for
   forensics — identical to the feedback store, because the same data-loss
   bug (2026-07-31 state.json truncation) must not recur here.
@@ -54,7 +54,11 @@ import os
 from collections import deque
 from datetime import date, datetime, timezone
 from pathlib import Path
-from uuid import uuid4
+
+try:
+    from scripts import json_store
+except ImportError:  # pragma: no cover - exercised only via CLI entrypoint
+    import json_store
 
 PAIR_SEP = "|"
 
@@ -101,15 +105,8 @@ def load(path: Path | None = None) -> dict:
 
 
 def _save(data: dict, path: Path | None = None) -> None:
-    target = _store_file(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     data["updated"] = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    # PID + per-write uuid so two writers — even two threads in ONE process, as
-    # the async MCP server can produce — never share a temp path and clobber
-    # each other's half-written bytes before the atomic rename.
-    tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid4().hex}.tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(target)
+    json_store.save(_store_file(path), data)
 
 
 def _read_for_write(target: Path) -> dict:
@@ -222,20 +219,7 @@ def record_coaccess(
     """
     normalized = [_norm_slug(s) for s in slugs]
     pairs_to_bump = _unordered_pairs(normalized)
-    if not pairs_to_bump:
-        return 0
-
-    if now is None:
-        from config import now_iso
-
-        now = now_iso()
-
-    data = _read_for_write(_store_file(path))
-    pairs = data.setdefault("pairs", {})
-    _bump_pairs(pairs, pairs_to_bump, now)
-    _evict_if_needed(pairs)
-    _save(data, path)
-    return len(pairs_to_bump)
+    return _record_pairs(pairs_to_bump, now=now, path=path)
 
 
 def _bump_pairs(pairs: dict, pair_list: list[tuple[str, str]], now: str) -> None:
@@ -271,11 +255,12 @@ def _record_pairs(
         from config import now_iso
 
         now = now_iso()
-    data = _read_for_write(_store_file(path))
-    pairs = data.setdefault("pairs", {})
-    _bump_pairs(pairs, clean, now)
-    _evict_if_needed(pairs)
-    _save(data, path)
+    with json_store.writing(_store_file(path)):
+        data = _read_for_write(_store_file(path))
+        pairs = data.setdefault("pairs", {})
+        _bump_pairs(pairs, clean, now)
+        _evict_if_needed(pairs)
+        _save(data, path)
     return len(clean)
 
 
@@ -446,14 +431,15 @@ def prune(
     it, so pruning is non-destructive to the knowledge itself.
     """
     today = today or date.today()
-    data = _read_for_write(_store_file(path))
-    pairs = data.get("pairs", {})
-    doomed = [
-        key for key, rec in pairs.items()
-        if _pair_weight(rec.get("events", []), today) < min_weight
-    ]
-    for key in doomed:
-        del pairs[key]
-    if doomed:
-        _save(data, path)
+    with json_store.writing(_store_file(path)):
+        data = _read_for_write(_store_file(path))
+        pairs = data.get("pairs", {})
+        doomed = [
+            key for key, rec in pairs.items()
+            if _pair_weight(rec.get("events", []), today) < min_weight
+        ]
+        for key in doomed:
+            del pairs[key]
+        if doomed:
+            _save(data, path)
     return len(doomed)

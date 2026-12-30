@@ -266,3 +266,34 @@ def test_load_articles_reads_frontmatter(tmp_path):
     assert "concepts/foo" in by_slug
     assert by_slug["concepts/foo"]["title"] == "Foo Bar Baz"
     assert by_slug["concepts/foo"]["aliases"] == ["FooBarAlias"]
+
+
+def test_apply_holds_the_writer_lock_from_the_read_on(tmp_path, monkeypatch):
+    """A compile that finishes between the read and the write would lose its facts."""
+    from contextlib import contextmanager
+
+    import kb_writer
+    from scripts import crosslink
+
+    (tmp_path / "concepts").mkdir()
+    for name, body in (("alpha-topic", "about the Beta Topic"), ("beta-topic", "x")):
+        (tmp_path / "concepts" / f"{name}.md").write_text(
+            f"---\ntitle: {name.replace('-', ' ').title()}\n---\n\n{body}\n", encoding="utf-8")
+    events = []
+
+    @contextmanager
+    def lock():
+        events.append("lock")
+        yield
+        events.append("unlock")
+
+    load = crosslink.load_articles
+    monkeypatch.setattr(crosslink, "load_articles", lambda root: events.append("read") or load(root))
+    for module in {kb_writer, __import__("scripts.kb_writer", fromlist=["x"])}:
+        monkeypatch.setattr(module, "knowledge_writer_lock", lock)
+
+    crosslink.run(tmp_path)
+    assert events == ["read"], "a preview needs no lock"
+    crosslink.run(tmp_path, apply=True)
+    assert events[1:] == ["lock", "read", "unlock"]
+    assert "[[concepts/beta-topic]]" in (tmp_path / "concepts" / "alpha-topic.md").read_text(encoding="utf-8")

@@ -20,89 +20,6 @@ sys.path.insert(0, str(_SCRIPTS))
 import utils  # noqa: E402
 
 
-# ── prompt sizing: the wiki index must not dominate the prompt ───────────────
-
-INDEX_HEADER = (
-    "# Knowledge Base Index\n\n"
-    "| Article | Summary | Compiled From | Updated |\n"
-    "|---------|---------|---------------|---------|\n"
-)
-
-
-def _write_index(tmp_path: Path, rows: int, summary_len: int = 400) -> Path:
-    body = "".join(
-        f"| [[concepts/article-{i}]] | {'x' * summary_len} | daily/2026-01-0{i % 9 + 1}.md | 2026-07-0{i % 9 + 1} |\n"
-        for i in range(rows)
-    )
-    path = tmp_path / "index.md"
-    path.write_text(INDEX_HEADER + body, encoding="utf-8")
-    return path
-
-
-@pytest.fixture
-def index(tmp_path, monkeypatch):
-    path = _write_index(tmp_path, rows=650)
-    monkeypatch.setattr(utils, "INDEX_FILE", path)
-    return path
-
-
-def test_compact_index_is_dramatically_smaller(index) -> None:
-    full = utils.read_wiki_index()
-    compact = utils.read_wiki_index(compact=True)
-    assert len(compact) < len(full) * 0.25, (
-        f"compact index is {len(compact)} vs full {len(full)} — not enough "
-        "reduction to keep the prompt inside the context window"
-    )
-
-
-def test_compact_index_keeps_every_article_row(index) -> None:
-    """Slugs are load-bearing: wikilink targets and UPDATE-vs-CREATE decisions."""
-    full = utils.read_wiki_index()
-    compact = utils.read_wiki_index(compact=True)
-    for i in range(650):
-        assert f"[[concepts/article-{i}]]" in compact, f"lost article-{i}"
-    assert full.count("[[concepts/article-") == compact.count("[[concepts/article-")
-
-
-def test_compact_index_drops_the_summary_column(index) -> None:
-    compact = utils.read_wiki_index(compact=True)
-    assert "xxxxx" not in compact, "summary prose should be gone"
-    assert "2026-07-" in compact, "updated date should be kept"
-
-
-def test_default_is_still_the_full_index(index) -> None:
-    """compact must be opt-in — other callers rely on the summaries."""
-    assert "xxxxx" in utils.read_wiki_index()
-
-
-def test_missing_index_returns_header_in_both_modes(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(utils, "INDEX_FILE", tmp_path / "nope.md")
-    assert "Knowledge Base Index" in utils.read_wiki_index()
-    assert "Knowledge Base Index" in utils.read_wiki_index(compact=True)
-
-
-def test_bom_prefixed_index_still_compacts(tmp_path, monkeypatch) -> None:
-    """The real index is written with a BOM; it must not defeat row parsing."""
-    path = tmp_path / "index.md"
-    path.write_text("﻿" + INDEX_HEADER +
-                    "| [[concepts/a]] | summary here | src.md | 2026-07-01 |\n",
-                    encoding="utf-8")
-    monkeypatch.setattr(utils, "INDEX_FILE", path)
-    compact = utils.read_wiki_index(compact=True)
-    assert "[[concepts/a]]" in compact
-    assert "summary here" not in compact
-
-
-def test_malformed_rows_pass_through_untouched(tmp_path, monkeypatch) -> None:
-    path = tmp_path / "index.md"
-    path.write_text(INDEX_HEADER + "| only-two | cells |\nnot a table row\n",
-                    encoding="utf-8")
-    monkeypatch.setattr(utils, "INDEX_FILE", path)
-    compact = utils.read_wiki_index(compact=True)
-    assert "not a table row" in compact
-    assert "only-two" in compact
-
-
 # ── write verification ───────────────────────────────────────────────────────
 
 def _articles_env(tmp_path, monkeypatch):
@@ -222,6 +139,7 @@ def _drive_ingest(tmp_path, monkeypatch, *, returncode, stdout, write_article):
     concepts.mkdir()
     monkeypatch.setattr(ingest, "CONCEPTS_DIR", concepts)
     monkeypatch.setattr(ingest, "CONNECTIONS_DIR", tmp_path / "connections")
+    monkeypatch.setattr(ingest, "KNOWLEDGE_DIR", tmp_path)
 
     source = tmp_path / "doc.md"
     source.write_text("# a source document", encoding="utf-8")
@@ -239,7 +157,7 @@ def _drive_ingest(tmp_path, monkeypatch, *, returncode, stdout, write_article):
         return sp.CompletedProcess(args=["claude"], returncode=returncode,
                                    stdout=stdout, stderr="")
 
-    monkeypatch.setattr(ingest.subprocess, "run", fake_run)
+    monkeypatch.setattr(sp, "run", fake_run)
     monkeypatch.setattr(ingest, "update_state", lambda *_a, **_k: None)
     monkeypatch.setattr(ingest.dedup, "similar_to_text", lambda *a, **k: [])
     monkeypatch.setattr(ingest.dedup, "format_preflight_block", lambda *a, **k: "")
@@ -271,18 +189,3 @@ def test_exit_zero_with_an_article_succeeds(tmp_path, monkeypatch) -> None:
                               stdout="done\n", write_article=True)
     assert ok is True
     assert list(state["ingested_sources"]) == ["research-output/doc.md"]
-
-
-def test_aliased_wikilink_survives_compaction(tmp_path, monkeypatch) -> None:
-    """[[slug|Label]] contains a pipe — splitting the row on | truncates it."""
-    path = tmp_path / "index.md"
-    path.write_text(
-        INDEX_HEADER
-        + "| [[concepts/foo|Foo Label]] | a summary | src.md | 2026-07-01 |\n"
-        + "| [[concepts/bar]] | has a | pipe inside | src.md | 2026-07-02 |\n",
-        encoding="utf-8")
-    monkeypatch.setattr(utils, "INDEX_FILE", path)
-    compact = utils.read_wiki_index(compact=True)
-    assert "[[concepts/foo|Foo Label]]" in compact, "aliased link was truncated"
-    assert "[[concepts/bar]]" in compact
-    assert "a summary" not in compact

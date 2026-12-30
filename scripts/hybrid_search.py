@@ -1,4 +1,4 @@
-"""Hybrid retrieval fusing vector (Chroma) and BM25 (rank_bm25) results.
+"""Hybrid retrieval fusing vector (Chroma) and BM25 (bm25_store) results.
 
 Uses Reciprocal Rank Fusion with the standard k=60 constant — no score
 normalization required, which matters because BM25 scores and Chroma

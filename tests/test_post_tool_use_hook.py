@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -87,6 +88,27 @@ class TestBuildDigest:
         cap = hook_module._MAX_DIGEST_CHARS
         assert len(digest["command"]) <= cap + 1  # +1 for the "…" glyph
         assert digest["command"].endswith("…")
+
+    def test_bash_command_secrets_are_redacted(self, hook_module):
+        secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        digest = hook_module.build_digest(
+            "Bash",
+            {"command": f"AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE AWS_SECRET_ACCESS_KEY={secret} aws s3 ls"},
+        )
+        assert secret not in digest["command"]
+        assert "AKIAIOSFODNN7EXAMPLE" not in digest["command"]
+        assert digest["command"].endswith("aws s3 ls")
+
+    def test_unknown_tool_string_secrets_are_redacted(self, hook_module):
+        digest = hook_module.build_digest(
+            "SomeMcpTool", {"token": "ghp_" + "a" * 36, "password": "hunter2", "limit": 5})
+        assert digest == {"token": "[REDACTED]", "password": "[REDACTED]", "limit": 5}
+
+    def test_a_huge_argument_is_not_searched_to_its_end(self, hook_module):
+        started = time.perf_counter()
+        digest = hook_module.build_digest("SomeMcpTool", {"body": "a-" * 5_000_000})
+        assert time.perf_counter() - started < 5
+        assert len(digest["body"]) == hook_module._MAX_DIGEST_CHARS + 1
 
     def test_grep_keeps_pattern_path_mode(self, hook_module):
         digest = hook_module.build_digest(

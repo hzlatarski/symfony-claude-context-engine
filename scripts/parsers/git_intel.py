@@ -1,8 +1,9 @@
-"""Git intelligence: hotspots, co-change, decision mining, ownership.
+"""Git intelligence: hotspots, co-change, ownership.
 
-Runs git log once, parses output, computes temporal-decay-weighted hotspot
-scores, detects co-change partners, mines commit messages for architectural
-decisions. Cached to knowledge/git-intel.json and invalidated on HEAD change.
+Parses ``git log``, computes temporal-decay-weighted hotspot scores and
+detects co-change partners. Cached to knowledge/git-intel.json and invalidated
+on HEAD change; the raw log is kept too, so a new commit costs one short
+``git log old..new`` instead of six months of history.
 
 Inspired by Repowise's algorithms but adapted for any git repo — no
 language-specific AST required.
@@ -11,14 +12,14 @@ from __future__ import annotations
 
 import json
 import math
-import re
+import os
 import subprocess
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # Analysis window — how far back we look
-SINCE = "6 months ago"
+WINDOW_DAYS = 180
 
 # Temporal decay half-life in days
 DECAY_TAU = 180.0
@@ -26,56 +27,75 @@ DECAY_TAU = 180.0
 # Only count a file as co-change partner if they appeared together >= this many times
 MIN_COCHANGE_COUNT = 2
 
-# Automated commit patterns to skip from decision mining
-_SKIP_COMMIT_RE = re.compile(r"^(Merge|Bump|chore|ci|style|build|release)\b", re.IGNORECASE)
-
-# Decision classification patterns (in priority order)
-_DECISION_PATTERNS = [
-    ("extraction",  re.compile(r"\bextract", re.IGNORECASE)),
-    ("migration",   re.compile(r"\bmigrat", re.IGNORECASE)),
-    ("replacement", re.compile(r"\breplac", re.IGNORECASE)),
-    ("removal",     re.compile(r"\b(remov|deprecat|delet)", re.IGNORECASE)),
-    ("refactor",    re.compile(r"\brefactor|\brewrit|\brestructur", re.IGNORECASE)),
-    ("introduction",re.compile(r"\bintroduc|\badd\b.*\b(module|service|system)", re.IGNORECASE)),
-]
+# First line of the kept raw log. Bump the version when the log format changes.
+_LOG_HEADER = "git-log v1 "
 
 
-def _classify_commit(message: str) -> str | None:
-    """Return a decision type if the commit looks like a decision, else None."""
-    if _SKIP_COMMIT_RE.match(message):
-        return None
-    for label, rx in _DECISION_PATTERNS:
-        if rx.search(message):
-            return label
-    return None
-
-
-def _git_log_numstat(project_root: Path) -> str:
-    """Run git log --numstat and return raw stdout."""
+def _git(project_root: Path, *args: str) -> str:
     return subprocess.check_output(
-        [
-            "git",
-            "log",
-            "--numstat",
-            f"--since={SINCE}",
-            "--format=__COMMIT__%H|%ae|%aI|%s",
-            "--no-merges",
-        ],
+        ["git", "-c", "core.quotepath=false", *args],
         cwd=str(project_root),
         text=True,
         encoding="utf-8",
         errors="replace",
         stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
 
 
+def _git_log(project_root: Path, revisions: str) -> str:
+    """``git log --numstat`` of the analysis window.
+
+    Without rename detection a moved file counts under its old and its new
+    name. With it, git prints ``src/{Old => New}/X.php``, which is no file.
+    """
+    return _git(
+        project_root, "log", "--numstat", "--no-renames", "--no-merges",
+        f"--since={WINDOW_DAYS}.days.ago", "--format=__COMMIT__%H|%ae|%aI|%ct|%s", revisions, "--",
+    )
+
+
+def _read_log(project_root: Path, head: str, log_file: Path | None) -> str:
+    """The raw log up to ``head``, extended from ``log_file`` when that is possible."""
+    old_head, old_log = "", ""
+    if log_file is not None:
+        try:
+            first, _, old_log = log_file.read_text(encoding="utf-8").partition("\n")
+        except (OSError, UnicodeDecodeError):
+            first = ""
+        if first.startswith(_LOG_HEADER):
+            old_head = first[len(_LOG_HEADER):]
+    if old_head == head:
+        return old_log
+    log = None
+    if old_head:
+        try:
+            # Fails when old_head is not part of the new history (rebase,
+            # other branch, pruned commit): then only a full read is right.
+            _git(project_root, "merge-base", "--is-ancestor", old_head, head)
+            log = _git_log(project_root, f"{old_head}..{head}") + old_log
+        except subprocess.CalledProcessError:
+            log = None
+    if log is None:
+        log = _git_log(project_root, head)
+    if log_file is not None:
+        _write(log_file, f"{_LOG_HEADER}{head}\n{log}")
+    return log
+
+
+def _write(path: Path, text: str) -> None:
+    """Replace ``path`` in one step. A cache that cannot be written is no error."""
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(text, encoding="utf-8", newline="\n")
+        os.replace(temporary, path)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+
+
 def _git_head(project_root: Path) -> str:
-    return subprocess.check_output(
-        ["git", "rev-parse", "HEAD"],
-        cwd=str(project_root),
-        text=True,
-        stdin=subprocess.DEVNULL,
-    ).strip()[:12]
+    return _git(project_root, "rev-parse", "HEAD").strip()
 
 
 def _parse_git_log(raw: str) -> tuple[dict, list]:
@@ -86,6 +106,8 @@ def _parse_git_log(raw: str) -> tuple[dict, list]:
         commits:  [(sha, date, age_days, msg, author, [file1, file2, ...])]
     """
     now = datetime.now(timezone.utc)
+    # The kept part of the log can hold commits that left the window since.
+    oldest = (now - timedelta(days=WINDOW_DAYS)).timestamp()
     per_file: dict[str, dict] = defaultdict(lambda: {"commits": []})
     commits: list = []
 
@@ -104,17 +126,18 @@ def _parse_git_log(raw: str) -> tuple[dict, list]:
         if line.startswith("__COMMIT__"):
             flush_commit()
             header = line[len("__COMMIT__"):]
-            parts = header.split("|", 3)
-            if len(parts) != 4:
+            parts = header.split("|", 4)
+            current_files = []
+            if len(parts) != 5 or not parts[3].isdigit() or int(parts[3]) < oldest:
+                current_sha = None
                 continue
-            current_sha, current_author, date_str, current_msg = parts
+            current_sha, current_author, date_str, _committed, current_msg = parts
             try:
                 current_date = datetime.fromisoformat(date_str)
                 current_age = (now - current_date).total_seconds() / 86400.0
             except ValueError:
                 current_date = now
                 current_age = 0.0
-            current_files = []
         elif line.strip() and current_sha:
             # numstat line: added\tdeleted\tpath
             parts = line.split("\t")
@@ -135,11 +158,14 @@ def _parse_git_log(raw: str) -> tuple[dict, list]:
     return dict(per_file), commits
 
 
-def parse(project_root: Path) -> dict:
-    """Run full git intelligence pass. Expensive — ~10-15 seconds."""
+def parse(project_root: Path, log_file: Path | None = None) -> dict:
+    """Run the git intelligence pass.
+
+    Seconds for the whole window; well under one when ``log_file`` holds the
+    log of an earlier run.
+    """
     head = _git_head(project_root)
-    raw = _git_log_numstat(project_root)
-    per_file, commits = _parse_git_log(raw)
+    per_file, commits = _parse_git_log(_read_log(project_root, head, log_file))
 
     # Compute hotspot score per file: sum of exp(-age/tau) across commits
     hotspot_list: list[dict] = []
@@ -210,60 +236,50 @@ def parse(project_root: Path) -> dict:
             {"file": p, "score": round(s, 2)} for p, s in partners[:5]
         ]
 
-    # Mine decisions from commit messages
-    decisions: list[dict] = []
-    seen_shas: set[str] = set()
-    for sha, date, age, msg, author, files in commits:
-        if sha in seen_shas:
-            continue
-        kind = _classify_commit(msg)
-        if not kind:
-            continue
-        seen_shas.add(sha)
-        decisions.append({
-            "type": kind,
-            "commit": sha[:12],
-            "date": date.isoformat() if date else "",
-            "message": msg,
-            "files": files[:20],  # cap for payload size
-        })
-
     # Stats
     stats = {
         "total_files_tracked": len(per_file),
         "hotspot_count": len(hotspot_list),
-        "decision_count": len(decisions),
-        "analysis_window_days": 180,
+        "analysis_window_days": WINDOW_DAYS,
     }
 
     return {
-        "head": head,
+        "head": head[:12],
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "hotspots": hotspot_list,
-        "decisions": decisions,
         "stats": stats,
     }
 
 
-def load_or_parse(project_root: Path, cache_file: Path | None = None) -> dict:
+_loaded: tuple[Path, dict] | None = None
+
+
+def load_or_parse(
+    project_root: Path, cache_file: Path | None = None, log_file: Path | None = None,
+) -> dict:
     """Return cached intel if HEAD matches, else rebuild and write cache."""
+    global _loaded
     if cache_file is None:
         cache_file = project_root / "knowledge" / "git-intel.json"
 
-    head = _git_head(project_root)
-
-    if cache_file.exists():
-        try:
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            if cached.get("head") == head:
-                return cached
-        except (json.JSONDecodeError, OSError):
-            pass
-
-    result = parse(project_root)
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    head = _git_head(project_root)[:12]
+    if _loaded is not None and _loaded[0] == cache_file and _loaded[1].get("head") == head:
+        return _loaded[1]
+    result = _load(cache_file, head)
+    if result is None:
+        result = parse(project_root, log_file)
+        _write(cache_file, json.dumps(result))
+    _loaded = (cache_file, result)
     return result
+
+
+def _load(cache_file: Path, head: str) -> dict | None:
+    """The cached intel, or None when it is missing, damaged or for another HEAD."""
+    try:
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return cached if isinstance(cached, dict) and cached.get("head") == head else None
 
 
 def summary(project_root: Path) -> str:

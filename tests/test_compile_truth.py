@@ -8,6 +8,20 @@ import pytest
 from scripts.compile_truth import score_confidence
 
 
+@pytest.fixture(autouse=True)
+def _own_article_folders(tmp_path, monkeypatch):
+    """Links are counted over ``utils.list_wiki_articles``, which has its own
+    copy of the folder names. Without this the tests read this machine's notes.
+    """
+    import utils
+
+    knowledge = tmp_path / "knowledge"
+    monkeypatch.setattr(utils, "KNOWLEDGE_DIR", knowledge)
+    monkeypatch.setattr(utils, "CONCEPTS_DIR", knowledge / "concepts")
+    monkeypatch.setattr(utils, "CONNECTIONS_DIR", knowledge / "connections")
+    monkeypatch.setattr(utils, "QA_DIR", knowledge / "qa")
+
+
 class TestConfidenceDecay:
     """Confidence should decay over time based on updated: date."""
 

@@ -23,7 +23,6 @@ long-lived so the cache pays for itself fast.
 """
 from __future__ import annotations
 
-from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -33,16 +32,13 @@ import chroma_client
 import config
 import embedder
 import hybrid_search
+import vector_store
 from chroma_path import ensure_active_chroma_dir
 from config import (
     CHROMA_COLLECTION_ARTICLES,
     CHROMA_COLLECTION_ARTICLES_GEMMA,
     LINKED_PROJECTS,
 )
-
-# RRF constant — must match hybrid_search._RRF_K so local hits and linked
-# hits live on the same fusion scale.
-_RRF_K = 60
 
 _LOCAL_LABEL = "<local>"
 
@@ -77,7 +73,7 @@ def _linked_candidates() -> list[tuple[str, Any]]:
     too. Under Gemma the legacy collection is the fallback for a sibling that
     has not migrated (or has only an empty, half-built Gemma collection).
     """
-    legacy = (CHROMA_COLLECTION_ARTICLES, None)
+    legacy = (CHROMA_COLLECTION_ARTICLES, embedder.SharedMiniLM())
     if config.active_embedder() == config.EMBEDDER_MINILM:
         return [legacy]
     return [(CHROMA_COLLECTION_ARTICLES_GEMMA, embedder.GemmaChromaEmbeddingFunction()), legacy]
@@ -86,81 +82,36 @@ def _linked_candidates() -> list[tuple[str, Any]]:
 def _open(client: Any, name: str, ef: Any) -> Any:
     """``get_collection``, never ``get_or_create``: searching must not create
     collections in another project's store."""
-    if ef is None:
-        return client.get_collection(name)
     return client.get_collection(name, embedding_function=ef)
 
 
-def _linked_articles_collection(client: Any) -> Any:
-    """The first non-empty candidate collection, or None."""
-    for name, ef in _linked_candidates():
-        try:
-            collection = _open(client, name, ef)
-            if collection.count() > 0:
-                return collection
-        except Exception:
-            continue
-    return None
-
-
-def _query_linked(client: Any, query: str, pool: int, where: Any) -> Any:
+def _query_linked(
+    client: Any,
+    query: str,
+    pool: int,
+    conditions: list[dict[str, Any]],
+    include_quarantined: bool,
+) -> list[dict[str, Any]]:
     """Query the best candidate; fall back to the next one if it errors."""
     for name, ef in _linked_candidates():
         try:
             collection = _open(client, name, ef)
             if collection.count() == 0:
                 continue
-            return collection.query(query_texts=[query], n_results=pool, where=where)
+            return vector_store.query_article_collection(
+                collection, query, pool, conditions, include_quarantined
+            )
         except Exception:
             continue
-    return None
+    return []
 
 
-def _build_where(
-    *,
-    min_confidence: float | None,
-    type_filter: str | None,
-    zone_filter: str | None,
-    include_quarantined: bool,
-) -> dict[str, Any] | None:
-    """Build the Chroma where clause — duplicated from vector_store on purpose.
-
-    Cross-project clients live in different process states; copying the
-    11 lines here is preferable to taking a cross-module dependency on
-    vector_store's private filter helpers.
-    """
-    conditions: list[dict[str, Any]] = []
-    if not include_quarantined:
-        conditions.append({"quarantined": {"$eq": False}})
-    if min_confidence is not None:
-        conditions.append({"confidence": {"$gte": float(min_confidence)}})
-    if type_filter is not None:
-        conditions.append({"type": {"$eq": type_filter}})
-    if zone_filter is not None:
-        conditions.append({"zone": {"$eq": zone_filter}})
-    if not conditions:
-        return None
-    if len(conditions) == 1:
-        return conditions[0]
-    return {"$and": conditions}
-
-
-def _flatten(result: dict[str, Any], project_label: str) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    ids = (result.get("ids") or [[]])[0]
-    docs = (result.get("documents") or [[]])[0]
-    metas = (result.get("metadatas") or [[]])[0]
-    dists = (result.get("distances") or [[]])[0]
-    for id_, doc, meta, dist in zip(ids, docs, metas, dists):
-        out.append({
-            "id": f"{project_label}::{id_}",
-            "slug": (meta or {}).get("slug") or id_,
-            "text": doc,
-            "metadata": meta or {},
-            "distance": dist,
-            "project": project_label,
-        })
-    return out
+def _label(hits: list[dict[str, Any]], project_label: str) -> list[dict[str, Any]]:
+    """Tag hits with their project; the prefix keeps equal ids of two projects apart."""
+    for hit in hits:
+        hit["project"] = project_label
+        hit["id"] = f"{project_label}::{hit.get('id')}"
+    return hits
 
 
 def search_articles_linked(
@@ -195,18 +146,10 @@ def search_articles_linked(
         zone_filter=zone_filter,
         include_quarantined=include_quarantined,
     )
-    for r in local:
-        r["project"] = _LOCAL_LABEL
-        r["id"] = f"{_LOCAL_LABEL}::{r.get('id')}"
+    ranked_lists = [_label(local, _LOCAL_LABEL)]
 
-    # Linked — one query per project, vector-only.
-    linked_by_project: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    where = _build_where(
-        min_confidence=min_confidence,
-        type_filter=type_filter,
-        zone_filter=zone_filter,
-        include_quarantined=include_quarantined,
-    )
+    # Linked — one query per project, vector-only, nearest first.
+    conditions = vector_store.article_conditions(min_confidence, type_filter, zone_filter)
     for project_path in LINKED_PROJECTS:
         # Held per project: a local write's reset() must not stop the
         # system under a query that is still running.
@@ -214,33 +157,7 @@ def search_articles_linked(
             client = _client_for(project_path)
             if client is None:
                 continue
-            res = _query_linked(client, query, pool, where)
-        if res is None:
-            continue
-        label = project_path.name or str(project_path)
-        linked_by_project[label].extend(_flatten(res, label))
+            hits = _query_linked(client, query, pool, conditions, include_quarantined)
+        ranked_lists.append(_label(hits, project_path.name or str(project_path)))
 
-    # Sort each linked-project list by distance (lower = better) so RRF
-    # ranks reflect that project's local quality.
-    for label, items in linked_by_project.items():
-        items.sort(key=lambda r: r.get("distance") if r.get("distance") is not None else 1.0)
-
-    # Fuse local + each project as separate rank lists.
-    scores: dict[str, float] = {}
-    merged: dict[str, dict[str, Any]] = {}
-
-    for rank, r in enumerate(local, start=1):
-        rid = r["id"]
-        scores[rid] = scores.get(rid, 0.0) + 1.0 / (_RRF_K + rank)
-        merged.setdefault(rid, r)
-
-    for label, items in linked_by_project.items():
-        for rank, r in enumerate(items, start=1):
-            rid = r["id"]
-            scores[rid] = scores.get(rid, 0.0) + 1.0 / (_RRF_K + rank)
-            merged.setdefault(rid, r)
-
-    ordered = sorted(merged.values(), key=lambda r: -scores[r["id"]])
-    for r in ordered:
-        r["rrf_score"] = scores[r["id"]]
-    return ordered[:limit]
+    return hybrid_search.fuse_rankings(ranked_lists, limit)

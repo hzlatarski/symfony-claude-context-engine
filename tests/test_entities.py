@@ -192,3 +192,18 @@ def test_collect_groups_articles_by_shared_entity(tmp_path):
     by_entity = entities.collect(tmp_path)
     host = by_entity["entity:host/65.21.4.203"]
     assert host["slugs"] == {"concepts/a", "concepts/b"}
+
+
+def test_hints_never_hide_a_match():
+    """A recognizer is skipped when none of its hints occur, so every kind of
+    match must contain one."""
+    text = (
+        "10.0.0.1 app:mail:send ROLE_ADMIN STRIPE_API_KEY MAILER_DSN wss://x.io/a "
+        "src/Foo/Bar.php templates/a/b.twig assets/x/y.js config/a/b.yaml FooService "
+        "BarRepository BazController AHandler ASubscriber AListener AFactory"
+    )
+    for recognizer in entities.RECOGNIZERS:
+        matches = [m.group(0) for m in recognizer.pattern.finditer(text) if recognizer.normalize(m.group(0))]
+        assert matches
+        for match in matches:
+            assert not recognizer.hints or any(hint in match for hint in recognizer.hints), match

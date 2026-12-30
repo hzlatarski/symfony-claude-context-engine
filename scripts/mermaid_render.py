@@ -34,11 +34,10 @@ def render_trace_tree(tree: dict[str, Any], root_label: str | None = None) -> st
 
     Tree shape: ``{symbol, kind?, confidence?, evidence?, truncated?, children: [...]}``.
     Root node has no ``kind``; children carry one (``call``, ``render``, etc.).
-    Cycles are surfaced as a ``(cycle)`` annotation on the truncated child.
+    A truncated child carries the reason, ``(cycle)`` or ``(repeat)``.
     """
     lines = ["flowchart TD"]
     counter = [0]
-    nodes_seen: set[str] = set()
 
     def _walk(node: dict, parent_id: str | None) -> None:
         counter[0] += 1
@@ -49,15 +48,13 @@ def render_trace_tree(tree: dict[str, Any], root_label: str | None = None) -> st
             label = root_label or f"**{sym}**"
         else:
             conf = node.get("confidence")
-            cycle = node.get("truncated") == "cycle"
             parts = [f"[{kind or 'call'}]" if kind else "", sym]
             if conf is not None:
                 parts.append(f"c={conf}")
-            if cycle:
-                parts.append("(cycle)")
+            if node.get("truncated"):
+                parts.append(f"({node['truncated']})")
             label = " ".join(p for p in parts if p)
         lines.append(f'  {nid}["{_label(label)}"]')
-        nodes_seen.add(nid)
         if parent_id is not None:
             lines.append(f"  {parent_id} --> {nid}")
         for child in node.get("children", []) or []:
@@ -102,12 +99,12 @@ def render_impact_graph(
 
     for path, info in affected_routes:
         route = info["route"]
-        methods = ",".join(route.get("methods") or [])
+        methods = ",".join(route.get("methods") or ["ANY"])
         risk = info.get("risk", 0)
         ctrl_short = route.get("controller", "?").rsplit("\\", 1)[-1]
         action = route.get("action", "?")
         label = f"{methods} {path}\\n→ {ctrl_short}::{action}\\nrisk {risk}"
-        rid = _id_for(path, route_ids)
+        rid = _id_for(f"{methods} {path}", route_ids)
         lines.append(f'  {rid}["{_label(label)}"]:::route')
         for reach in info.get("reaches", []):
             mid = method_ids.get(reach["symbol"])

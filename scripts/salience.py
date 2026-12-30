@@ -139,6 +139,23 @@ def resolve_max_pair_edges(value: int | dict | None) -> dict[str, int]:
     return {**DEFAULT_MAX_PAIR_EDGES, **value}
 
 
+def _node_betweenness(g, edge_betweenness: list[float]) -> list[float]:
+    """Node betweenness, read off the edge betweenness instead of a second pass.
+
+    A shortest path that runs through a node uses two of its edges; one that
+    ends there uses one. The paths that end at a node are one per other node
+    of its component.
+    """
+    totals = [0.0] * g.vcount()
+    for edge, score in zip(g.es, edge_betweenness):
+        for end in edge.tuple:
+            totals[end] += score
+    for component in g.connected_components():
+        for node in component:
+            totals[node] = round((totals[node] - (len(component) - 1)) / 2, 6)
+    return totals
+
+
 def compute(
     graph: dict,
     *,
@@ -182,7 +199,8 @@ def compute(
 
     g, node_ids = _build_igraph(graph)
     degrees = g.degree()
-    node_bt = g.betweenness()
+    edge_bt = g.edge_betweenness()
+    node_bt = _node_betweenness(g, edge_bt)
 
     def _row(idx: int) -> dict:
         nid = node_ids[idx]
@@ -236,7 +254,6 @@ def compute(
                 community_of[member_idx] = community["community_id"]
 
     neighbours = [set(g.neighbors(i)) for i in range(len(node_ids))]
-    edge_bt = g.edge_betweenness()
 
     # How many edges join each ordered-by-id pair of communities. This is the
     # filter that makes "surprising" mean anything. Without it the ranking is
@@ -543,14 +560,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    from config import KNOWLEDGE_DIR, PROJECT_ROOT
+    from config import CACHE_DIR, KNOWLEDGE_DIR, PROJECT_ROOT
     from utils import make_stdout_unicode_safe
     import unified_graph
 
     make_stdout_unicode_safe()
 
     graph = unified_graph.build_for_project(PROJECT_ROOT, KNOWLEDGE_DIR)
-    cache_path = KNOWLEDGE_DIR / "salience.json"
+    cache_path = CACHE_DIR / "salience.json"
     if args.no_cache:
         report = compute(graph, max_pair_edges=args.max_pair_edges)
     else:

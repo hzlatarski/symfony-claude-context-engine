@@ -21,11 +21,10 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from pathlib import Path
 
-from config import KNOWLEDGE_DIR, CONCEPTS_DIR, CONNECTIONS_DIR, QA_DIR
+from config import KNOWLEDGE_DIR, CONCEPTS_DIR, CONNECTIONS_DIR
 from utils import (
-    count_inbound_links,
+    atomic_write_text,
     extract_wikilinks,
     list_wiki_articles,
     load_contradictions,
@@ -447,15 +446,15 @@ def build_inbound_link_map() -> dict[str, int]:
     """Build a map of article slug → inbound link count.
 
     Scans all articles once and counts how many other articles link to each.
-    More efficient than calling count_inbound_links() per article.
     """
     link_counts: dict[str, int] = {}
 
     all_articles = list_wiki_articles()
     for article in all_articles:
         content = article.read_text(encoding="utf-8")
+        own_slug = article.relative_to(KNOWLEDGE_DIR).as_posix().removesuffix(".md")
         for link in extract_wikilinks(content):
-            if link.startswith("daily/"):
+            if link.startswith("daily/") or link == own_slug:
                 continue
             link_counts[link] = link_counts.get(link, 0) + 1
 
@@ -654,35 +653,38 @@ def compile_truth(
             lines.append(section)
             lines.append("")
 
-    KNOWLEDGE_DIR.mkdir(parents=True, exist_ok=True)
-    COMPILED_TRUTH_FILE.write_text("\n".join(lines), encoding="utf-8")
+    # Atomic: SessionStart puts this file into every new session.
+    atomic_write_text(COMPILED_TRUTH_FILE, "\n".join(lines))
 
     return included_count, total_count, pinned_count
 
 
 def _load_clusters_for_truth(limit: int = 5) -> list[dict]:
-    """Load up to ``limit`` largest communities for compiled-truth.
+    """Load the ``limit`` largest communities that contain articles.
 
-    Pure-function wrapper around the same cache used by the MCP tools.
-    Returns a slim shape so the section renderer stays trivial.
+    Uses the same cache as the MCP tools. The sample names articles only: this
+    section is about the knowledge base, not about the code around it.
     """
     import communities as _comm
+    import config
     import unified_graph as _ug
     from parsers import PROJECT_ROOT
 
-    min_size = 2
     graph = _ug.build_for_project(PROJECT_ROOT, KNOWLEDGE_DIR)
-    cache_path = KNOWLEDGE_DIR / f"communities.min{min_size}.json"
-    clusters = _comm.load_or_compute(graph, cache_path=cache_path, min_size=min_size)
-    return [
-        {
-            "label": c["label"],
-            "size": c["size"],
-            "hub_node": c["hub_node"],
-            "sample": [graph["nodes"].get(m, {}).get("label", m) for m in c["members"][:5]],
-        }
-        for c in clusters[:limit]
-    ]
+    clusters = _comm.load_or_compute(graph, cache_path=config.CACHE_DIR / "communities.json")
+    out: list[dict] = []
+    for c in clusters:
+        articles = [m for m in c["members"] if m.startswith("article:")]
+        if articles:
+            out.append({
+                "label": c["label"],
+                "size": c["size"],
+                "hub_node": c["hub_node"],
+                "sample": [graph["nodes"].get(m, {}).get("label", m) for m in articles[:5]],
+            })
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _render_clusters_section(limit: int = 5) -> str | None:

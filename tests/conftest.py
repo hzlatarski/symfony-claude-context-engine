@@ -44,7 +44,22 @@ def _redirect_state_file(tmp_path, monkeypatch):
     sandbox = tmp_path / "state.json"
     monkeypatch.setattr(config, "STATE_FILE", sandbox, raising=False)
     monkeypatch.setattr(utils, "STATE_FILE", sandbox, raising=False)
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path / ".cache")
     return sandbox
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_real_speech_model():
+    """Opening the viewer's voice page loads the model in a thread of its own.
+
+    It would arrive seconds later, in the middle of some other test. For the
+    whole session, because the thread outlives the test that started it.
+    """
+    from whisper import transcribe
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(transcribe, "preload_model", lambda: None)
+        yield
 
 
 def _record_census(path: Path) -> dict[str, int] | None:

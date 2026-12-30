@@ -6,6 +6,9 @@ __pycache__/
 *.pyc
 .venv/
 
+# Derived caches, rebuilt on demand
+.cache/
+
 # Runtime state
 scripts/state.json
 scripts/state.json.*
@@ -16,6 +19,11 @@ scripts/flush.log.*
 scripts/compile.log
 scripts/session-flush-*
 scripts/flush-context-*
+
+# Half-written files of a process that was killed. An untracked file would make
+# the next upgrade refuse to run.
+.*.tmp
+scripts/*.tmp*
 
 # Cross-process lock files and the durable pending-flush queue. These carry
 # session IDs, cursors, and local paths — never commit them. Scoped to

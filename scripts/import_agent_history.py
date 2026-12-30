@@ -63,6 +63,14 @@ def _load_registry():
     return agent_adapters
 
 
+def _load_redact():
+    try:
+        from scripts import redact  # type: ignore
+    except ImportError:
+        import redact  # type: ignore
+    return redact
+
+
 # ── Pure helpers ───────────────────────────────────────────────────────
 
 def _normalize_path(p: str) -> str:
@@ -177,6 +185,7 @@ def _content_hash(text: str) -> str:
 
 
 def _import_for_agent(agent_name, registry, config, project, since, out_dir, limit, dry_run):
+    redact_secrets = _load_redact().redact_secrets
     adapter = registry.get_adapter(agent_name)
     store = adapter.default_store()
     files = discover_sessions(store, adapter.glob)
@@ -200,7 +209,8 @@ def _import_for_agent(agent_name, registry, config, project, since, out_dir, lim
             continue
 
         processed += 1
-        markdown = render_session_markdown(session)
+        # Lands under knowledge/, which projects commit to git.
+        markdown = redact_secrets(render_session_markdown(session))
         target = out_dir / _output_name(session)
 
         if target.exists():

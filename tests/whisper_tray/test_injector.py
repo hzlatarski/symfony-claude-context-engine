@@ -1,5 +1,7 @@
 from unittest.mock import patch
 
+import pytest
+
 from whisper_tray.injector import inject
 from whisper_tray.settings import DEFAULTS
 
@@ -54,3 +56,17 @@ def test_inject_returns_false_on_pyautogui_error():
         mock_gui.hotkey.side_effect = Exception("elevated window")
         result = inject("hello", settings)
     assert result is False
+
+
+@pytest.mark.parametrize(("in_front", "pasted"), [(11, True), (22, False)])
+def test_text_is_pasted_into_the_target_window_only(in_front, pasted):
+    settings = {**DEFAULTS, "auto_paste": True}
+    with patch("whisper_tray.injector.pyperclip") as mock_clip, \
+         patch("whisper_tray.injector.pyautogui") as mock_gui, \
+         patch("whisper_tray.injector.time"), \
+         patch("whisper_tray.injector._force_foreground"), \
+         patch("whisper_tray.injector.ctypes") as mock_ctypes:
+        mock_ctypes.windll.user32.GetForegroundWindow.return_value = in_front
+        assert inject("hello", settings, target_hwnd=11) is pasted
+    assert mock_gui.hotkey.called is pasted
+    mock_clip.copy.assert_called_once_with("hello")

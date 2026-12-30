@@ -37,19 +37,18 @@ ever written. A prose ``path``/``service`` that matches an existing
 from __future__ import annotations
 
 from pathlib import Path
+from typing import NamedTuple
 import re
 
-# ``entities`` (prose entity extraction) resolves under two import regimes
-# depending on how the entrypoint set up sys.path — mirror the parsers pattern.
+# These resolve under two import regimes depending on how the entrypoint set
+# up sys.path.
 try:
-    from scripts import entities
-except ImportError:  # pragma: no cover - exercised only via CLI entrypoint
-    import entities
-
-try:
-    from scripts import coaccess
+    from scripts import coaccess, entities
+    from scripts.parsers import FileMemo, call_graph as call_graph_parser, code_root, route_map, scan_files
 except ImportError:  # pragma: no cover - exercised only via CLI entrypoint
     import coaccess
+    import entities
+    from parsers import FileMemo, call_graph as call_graph_parser, code_root, route_map, scan_files
 
 _TYPED_WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\](?:\{([a-z0-9_]+)\})?")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -78,6 +77,32 @@ def _resolve_entity_target(
     return None
 
 
+ARTICLE_DIRS = ("concepts", "connections", "qa")
+
+
+class _Article(NamedTuple):
+    """What one article contributes to the graph."""
+
+    meta: dict
+    links: list[tuple[str, str | None]]
+    sources: list[str]
+    entities: list
+
+
+def _read_article(source: bytes, _rel: str) -> _Article:
+    content = source.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    prose = _HTML_COMMENT_RE.sub("", content)
+    return _Article(
+        meta=_parse_article_frontmatter(content),
+        links=[(m.group(1), m.group(2)) for m in _TYPED_WIKILINK_RE.finditer(prose)],
+        sources=list(dict.fromkeys(_SRC_ANCHOR_RE.findall(prose))),
+        entities=entities.extract(prose),
+    )
+
+
+_article_memos: dict[str, FileMemo[_Article]] = {name: FileMemo() for name in ARTICLE_DIRS}
+
+
 def build(call_graph: dict, knowledge_root: Path) -> dict:
     """Return ``{nodes, edges}`` for the unified graph.
 
@@ -94,7 +119,7 @@ def build(call_graph: dict, knowledge_root: Path) -> dict:
     """
     nodes: dict[str, dict] = {}
     edges: list[dict] = []
-    article_contents: dict[str, str] = {}
+    articles: dict[str, _Article] = {}
 
     def _emit_rationale(owner_id: str, file_path: str, notes: list[dict]) -> None:
         """Materialize ``note:`` leaf nodes for one symbol/class's rationale.
@@ -144,11 +169,9 @@ def build(call_graph: dict, knowledge_root: Path) -> dict:
             "kind": "symbol",
             "label": symbol_id_raw.rsplit("::", 1)[-1] if "::" in symbol_id_raw else symbol_id_raw,
         }
-        cls = sym_info.get("class", "")
-        if cls:
-            class_id = f"class:{cls}"
-            if class_id in nodes:
-                edges.append({"from": class_id, "to": symbol_id, "kind": "defines"})
+        class_id = f"class:{symbol_id_raw.rpartition('::')[0]}"
+        if class_id in nodes:
+            edges.append({"from": class_id, "to": symbol_id, "kind": "defines"})
         _emit_rationale(symbol_id, sym_info.get("file", ""), sym_info.get("rationale", []))
 
     for edge in call_graph.get("edges", []):
@@ -177,22 +200,18 @@ def build(call_graph: dict, knowledge_root: Path) -> dict:
             new_edge["evidence"] = edge["evidence"]
         edges.append(new_edge)
 
-    for subdir in ("concepts", "connections", "qa"):
+    for subdir, memo in _article_memos.items():
         root = knowledge_root / subdir
-        if not root.exists():
-            continue
-        for md in sorted(root.glob("*.md")):
-            slug = f"{subdir}/{md.stem}"
-            node_id = f"article:{slug}"
-            content = md.read_text(encoding="utf-8")
-            meta = _parse_article_frontmatter(content)
+        for name, article in memo.read(root, scan_files(root, ".md", recursive=False), _read_article):
+            stem = name.removesuffix(".md")
+            node_id = f"article:{subdir}/{stem}"
             nodes[node_id] = {
                 "kind": "article",
-                "label": meta.get("title") or md.stem,
-                "type": meta.get("type", "unknown"),
-                "confidence": meta.get("confidence"),
+                "label": article.meta.get("title") or stem,
+                "type": article.meta.get("type", "unknown"),
+                "confidence": article.meta.get("confidence"),
             }
-            article_contents[node_id] = content
+            articles[node_id] = article
 
     # Short-name → class node id(s), for folding ``service`` entities into
     # existing code nodes. Built once, after Pass 0 has minted class nodes.
@@ -202,10 +221,8 @@ def build(call_graph: dict, knowledge_root: Path) -> dict:
             class_by_shortname.setdefault(ndata["label"], []).append(nid)
 
     # Pass 2: emit edges that reference other nodes.
-    for src_id, content in article_contents.items():
-        stripped = _HTML_COMMENT_RE.sub("", content)
-
-        for target, relation in [(m.group(1), m.group(2)) for m in _TYPED_WIKILINK_RE.finditer(stripped)]:
+    for src_id, article in articles.items():
+        for target, relation in article.links:
             target_id = f"article:{target}"
             if target_id not in nodes:
                 continue
@@ -214,12 +231,8 @@ def build(call_graph: dict, knowledge_root: Path) -> dict:
                 edge["relation"] = relation
             edges.append(edge)
 
-        seen_anchors: set[str] = set()
         cited_files: set[str] = set()
-        for anchor in _SRC_ANCHOR_RE.findall(stripped):
-            if anchor in seen_anchors:
-                continue
-            seen_anchors.add(anchor)
+        for anchor in article.sources:
             file_id = f"file:{anchor}"
             if file_id not in nodes:
                 nodes[file_id] = {"kind": "file", "label": anchor}
@@ -228,7 +241,7 @@ def build(call_graph: dict, knowledge_root: Path) -> dict:
 
         # Entity mentions (Slice 2): recurring named things in prose. Fold into
         # an existing code node when unambiguous, else mint an ``entity:`` node.
-        for ent in entities.extract(stripped):
+        for ent in article.entities:
             target_id = _resolve_entity_target(
                 ent.canonical_id, ent.type, nodes, class_by_shortname
             )
@@ -277,17 +290,10 @@ def build_for_project(project_root: Path, knowledge_root: Path) -> dict:
     call ``call_graph.parse()`` independently and *skip* fetch resolution,
     so their graphs would silently disagree with the MCP server's (which
     resolves fetch edges via ``ParseCache.get_call_graph``).
-
-    The ``parsers`` package resolves under two import regimes depending on
-    how the calling entrypoint set up ``sys.path`` — try both.
     """
-    try:
-        from scripts.parsers import call_graph, code_root, route_map
-    except ImportError:
-        from parsers import call_graph, code_root, route_map
-
-    cg = call_graph.parse(code_root(project_root))
-    call_graph.resolve_fetch_edges(cg, route_map.parse(code_root(project_root)))
+    root = code_root(project_root)
+    cg = call_graph_parser.parse(root)
+    call_graph_parser.resolve_fetch_edges(cg, route_map.parse(root))
     return build(call_graph=cg, knowledge_root=knowledge_root)
 
 

@@ -9,12 +9,14 @@ Design notes
 - Mirrors vector_store's (slug, zone) granularity so zone_filter keeps
   working across both retrieval paths. Each article contributes up to two
   corpus entries, one per non-empty Truth zone.
-- Lazy, in-process singleton. First search builds the index from the
-  knowledge tree; subsequent searches reuse it until a sentinel mtime
-  (``state.json``) advances, at which point the index is rebuilt. The
-  sentinel is written by ``reindex.reindex_articles`` on every successful
-  embed, so a fresh compile automatically invalidates BM25 too — without
-  any inter-process messaging.
+- The index is an inverted index with precomputed Okapi weights, saved to
+  ``.cache/`` as one ``.npz`` file. The prompt hook is a new process on every
+  prompt; building the index from 1,600 articles cost it 1.4 s each time,
+  loading the saved one costs well under 0.1 s.
+- Freshness: every search compares a signature of the article files (name,
+  mtime, size) and the quarantine file. It replaces the old ``state.json``
+  mtime check, which rebuilt after every unrelated state write and missed
+  articles edited by hand.
 - Tokenizer splits camelCase, snake_case, kebab-case, and punctuation so
   ``HybridEmailValidationService`` matches both the full identifier and
   its component words. BM25's IDF already down-weights common tokens, so
@@ -22,27 +24,43 @@ Design notes
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
+import os
 import re
+import threading
+from collections import Counter
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-# rank_bm25 (and its numpy dep) import eagerly here, NOT inside _build_index().
-# FastMCP dispatches sync tool functions on an asyncio worker thread; deferring
-# this import to first-call meant the import ran from that worker, where it
-# could deadlock on Python's import lock against the main thread (which is
-# blocked inside FastMCP's event loop). Symptom was a >99s hang on the first
-# search_knowledge call. Eager import is cheap (~0.1s on Windows) and once
-# loaded the module is cached in sys.modules, so we never pay it twice.
-from rank_bm25 import BM25Okapi
+# Imported eagerly, NOT on first search: FastMCP dispatches sync tools on a
+# worker thread, and a first import from there can deadlock on Python's import
+# lock against the main thread (seen as a >99s hang on the first search).
+import numpy as np
 
-_index: Any = None                             # BM25Okapi | None
+_log = logging.getLogger(__name__)
+
+# Okapi parameters; the values rank_bm25 used, so scores did not change when
+# this module stopped depending on it.
+_K1 = 1.5
+_B = 0.75
+_EPSILON = 0.25
+
+# Bump when the saved layout, the tokenizer or the zone extraction changes.
+_CACHE_VERSION = 1
+_ARTICLE_DIRS = ("concepts", "connections", "qa")
+
+_lock = threading.RLock()
+_index: "TokenIndex | None" = None
 _docs: list[dict[str, Any]] = []               # parallel to the corpus
-_last_sentinel_mtime: float | None = None
+_signature: str | None = None
 
 # Split any camelCase / PascalCase boundary so "HybridEmailValidationService"
 # becomes "Hybrid Email Validation Service" before the lowercasing pass.
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
-_NON_TOKEN_RE = re.compile(r"[^a-z0-9]+")
+_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 
 
 def tokenize(text: str) -> list[str]:
@@ -55,72 +73,154 @@ def tokenize(text: str) -> list[str]:
     """
     if not text:
         return []
-    decamelled = _CAMEL_RE.sub(r"\1 \2", text)
-    lowered = decamelled.lower()
-    tokens = _NON_TOKEN_RE.split(lowered)
-    return [t for t in tokens if len(t) >= 2]
+    return _TOKEN_RE.findall(_CAMEL_RE.sub(r"\1 \2", text).lower())
 
 
 class TokenIndex:
     """BM25 over an arbitrary text corpus, using this project's tokenizer.
 
-    Extracted from ``_build_index``/``search_articles`` so the retrieval
-    benchmark can score the *same* keyword ranking over a foreign corpus.
-    A reimplementation in the harness would measure the harness, not us.
+    Shared with the retrieval benchmark so it scores the *same* keyword
+    ranking over a foreign corpus. A reimplementation in the harness would
+    measure the harness, not us.
 
-    ``rank`` returns ``(corpus_index, score)`` pairs, highest first, gated
-    on token presence rather than on a positive score — see the comment in
-    ``rank`` for why that distinction is load-bearing.
+    Layout: for term ``t`` the postings are ``_doc_ids[_offsets[t]:_offsets[t+1]]``
+    with the finished Okapi weight of each posting in ``_weights``, so a query
+    only adds up the postings of its own terms.
     """
 
-    __slots__ = ("_bm25", "_token_sets", "_size")
+    __slots__ = ("_vocab", "_offsets", "_doc_ids", "_weights", "_size")
 
     def __init__(self, texts: list[str] | tuple[str, ...]) -> None:
-        tokenized = [tokenize(text) for text in texts]
-        self._size = len(tokenized)
-        self._token_sets = [set(tokens) for tokens in tokenized]
-        # BM25Okapi divides by the average document length, which is 0 when
-        # every document tokenizes to nothing — guard rather than let it
-        # raise from inside the library.
-        self._bm25 = BM25Okapi(tokenized) if any(tokenized) else None
+        vocab: dict[str, int] = {}
+        term_ids: list[int] = []
+        freqs: list[int] = []
+        terms_per_doc: list[int] = []
+        doc_lengths: list[int] = []
+        for text in texts:
+            tokens = tokenize(text)
+            counts = Counter(tokens)
+            for term, count in counts.items():
+                term_ids.append(vocab.setdefault(term, len(vocab)))
+                freqs.append(count)
+            terms_per_doc.append(len(counts))
+            doc_lengths.append(len(tokens))
+
+        self._size = len(doc_lengths)
+        self._vocab = vocab
+        terms = np.asarray(term_ids, dtype=np.int64)
+        doc_ids = np.repeat(np.arange(self._size, dtype=np.int32), terms_per_doc)
+        doc_freq = np.bincount(terms, minlength=len(vocab))
+        self._offsets = np.concatenate(([0], np.cumsum(doc_freq))).astype(np.int64)
+        if not vocab:  # empty corpus, or nothing but punctuation
+            self._doc_ids = doc_ids
+            self._weights = np.zeros(0)
+            return
+
+        idf = np.log(self._size - doc_freq + 0.5) - np.log(doc_freq + 0.5)
+        # A term in most documents gets a negative IDF; Okapi floors it to a
+        # fraction of the average instead.
+        idf[idf < 0] = _EPSILON * idf.mean()
+
+        lengths = np.asarray(doc_lengths, dtype=np.float64)
+        norm = _K1 * (1 - _B + _B * lengths / lengths.mean())
+        tf = np.asarray(freqs, dtype=np.float64)
+        weights = idf[terms] * (tf * (_K1 + 1) / (tf + norm[doc_ids]))
+
+        by_term = np.argsort(terms, kind="stable")
+        self._doc_ids = doc_ids[by_term]
+        self._weights = weights[by_term]
 
     def __len__(self) -> int:
         return self._size
 
     def rank(self, query: str) -> list[tuple[int, float]]:
-        """Rank the corpus against ``query``; highest score first."""
-        if self._bm25 is None:
-            return []
-        query_tokens = tokenize(query)
-        if not query_tokens:
-            return []
-        query_set = set(query_tokens)
+        """``(corpus_index, score)`` pairs for ``query``, highest score first.
 
-        scores = self._bm25.get_scores(query_tokens)
-        # Gate on token presence, NOT on score. BM25Okapi's IDF goes
-        # negative when a term appears in most of the corpus, so a genuine
-        # match can score below zero; "score > 0" would silently drop it.
-        hits = [
-            (position, float(score))
-            for position, score in enumerate(scores)
-            if query_set & self._token_sets[position]
-        ]
-        hits.sort(key=lambda pair: -pair[1])
-        return hits
+        A document is a hit when it holds at least one query token, NOT when
+        its score is positive: the floored IDF of a very common term can still
+        be negative, and "score > 0" would silently drop a genuine match.
+        """
+        scores = np.zeros(self._size)
+        matched = np.zeros(self._size, dtype=bool)
+        for term, count in Counter(tokenize(query)).items():
+            term_id = self._vocab.get(term)
+            if term_id is None:
+                continue
+            postings = slice(self._offsets[term_id], self._offsets[term_id + 1])
+            doc_ids = self._doc_ids[postings]
+            scores[doc_ids] += count * self._weights[postings]
+            matched[doc_ids] = True
+        hits = np.flatnonzero(matched)
+        order = hits[np.argsort(-scores[hits], kind="stable")]
+        return [(int(position), float(scores[position])) for position in order]
+
+    def to_arrays(self) -> dict[str, np.ndarray]:
+        return {
+            "vocab": _to_bytes(list(self._vocab)),
+            "offsets": self._offsets,
+            "doc_ids": self._doc_ids,
+            "weights": self._weights,
+            "size": np.asarray(self._size),
+        }
+
+    @classmethod
+    def from_arrays(cls, arrays: Any) -> "TokenIndex":
+        index = cls.__new__(cls)
+        index._vocab = {term: i for i, term in enumerate(_from_bytes(arrays["vocab"]))}
+        index._offsets = arrays["offsets"]
+        index._doc_ids = arrays["doc_ids"]
+        index._weights = arrays["weights"]
+        index._size = int(arrays["size"])
+        return index
 
 
-def _sentinel_mtime() -> float:
-    """Return state.json's mtime or 0.0 if the file does not yet exist."""
+def _to_bytes(value: Any) -> np.ndarray:
+    """JSON as a byte array, so the cache file never needs pickle to load."""
+    return np.frombuffer(json.dumps(value, ensure_ascii=False).encode("utf-8"), dtype=np.uint8)
+
+
+def _from_bytes(array: np.ndarray) -> Any:
+    return json.loads(array.tobytes().decode("utf-8"))
+
+
+def _corpus_signature() -> str:
+    """Changes exactly when an article or the quarantine list changes.
+
+    One directory listing per folder: about 5 ms for 1,600 articles, because
+    ``scandir`` returns size and mtime with the names on Windows.
+    """
     import config
 
+    knowledge_dir = config.KNOWLEDGE_DIR
+    digest = hashlib.sha256(f"{_CACHE_VERSION}\0{knowledge_dir}".encode("utf-8"))
+    for subdir in _ARTICLE_DIRS:
+        try:
+            with os.scandir(knowledge_dir / subdir) as entries:
+                rows = sorted(
+                    (entry.name, stat.st_mtime_ns, stat.st_size)
+                    for entry in entries
+                    if entry.name.endswith(".md")
+                    for stat in (entry.stat(),)
+                )
+        except FileNotFoundError:
+            rows = []
+        digest.update(f"\0{subdir}\0{rows}".encode("utf-8"))
     try:
-        return config.STATE_FILE.stat().st_mtime
+        digest.update((knowledge_dir / "contradictions.json").read_bytes())
     except FileNotFoundError:
-        return 0.0
+        pass
+    return digest.hexdigest()
 
 
-def _iter_article_zones() -> list[dict[str, Any]]:
-    """Yield one corpus record per (slug, zone) pair with its tokenized text.
+def _iter_article_zones() -> tuple[list[dict[str, Any]], bool]:
+    """One corpus record per non-empty (slug, zone) pair, and whether that is all.
+
+    False when an article could not be opened just now: the caller must not keep
+    an index without it, because nothing would trigger a rebuild later.
+
+    ``index_text`` is what gets indexed: the zone with the title folded in.
+    ``text`` is the excerpt shown to callers, without the title. Indexing
+    ``text`` would silently drop every title term from search.
 
     Imports live inside the function so the module stays cheap to import
     under pytest (no compile_truth pull-in until the first search).
@@ -136,7 +236,7 @@ def _iter_article_zones() -> list[dict[str, Any]]:
 
     knowledge_dir = config.KNOWLEDGE_DIR
     articles: list[Path] = []
-    for subdir in ("concepts", "connections", "qa"):
+    for subdir in _ARTICLE_DIRS:
         root = knowledge_dir / subdir
         if root.exists():
             articles.extend(sorted(root.glob("*.md")))
@@ -145,15 +245,20 @@ def _iter_article_zones() -> list[dict[str, Any]]:
         knowledge_dir / "contradictions.json"
     )
     records: list[dict[str, Any]] = []
+    complete = True
 
     for article in articles:
+        # One unreadable article must not take search down.
         try:
             content = article.read_text(encoding="utf-8")
-        except OSError:
+        except OSError as exc:
+            _log.warning("article left out of this search: %s: %s", article.name, exc)
+            complete = False
             continue
+        except UnicodeDecodeError:
+            continue  # stays unreadable until somebody changes the file
 
-        rel = str(article.relative_to(knowledge_dir)).replace("\\", "/")
-        slug = rel.removesuffix(".md")
+        slug = article.relative_to(knowledge_dir).as_posix().removesuffix(".md")
         fm = parse_frontmatter(content)
         zones = extract_zones(content)
 
@@ -176,62 +281,87 @@ def _iter_article_zones() -> list[dict[str, Any]]:
         for zone_name, zone_text in (("observed", zones.observed), ("synthesized", zones.synthesized)):
             if not zone_text.strip():
                 continue
-            # Fold the title into the tokenized stream so title terms
-            # contribute to the BM25 score without inflating the stored
-            # excerpt text.
-            index_text = f"{title} {zone_text}"
-            tokens = tokenize(index_text)
-            if not tokens:
-                continue
             records.append({
                 "id": f"{slug}::{zone_name}",
                 "slug": slug,
                 "text": zone_text,
-                # The exact string the index is built from — title folded in.
-                # Kept separate from "text" (the excerpt shown to callers) so
-                # rebuilding the index can never silently drop title terms.
-                "index_text": index_text,
-                "tokens": tokens,
+                "index_text": f"{title} {zone_text}",
                 "metadata": {**base_metadata, "zone": zone_name},
             })
 
-    return records
+    return records, complete
 
 
-def _build_index() -> None:
-    """Rebuild the BM25 corpus from the current knowledge tree."""
-    global _index, _docs
+def _cache_file() -> Path:
+    import config
 
-    _docs = _iter_article_zones()
-    if not _docs:
-        _index = None
-        return
-    # Build from "index_text", NOT "text": the title is deliberately folded
-    # into the indexed stream and "text" omits it. Indexing "text" here
-    # silently drops every title term from search.
-    _index = TokenIndex([d["index_text"] for d in _docs])
+    # One file per knowledge tree, so a redirected tree never reads or evicts
+    # the real one's index.
+    key = hashlib.sha256(str(config.KNOWLEDGE_DIR).encode("utf-8")).hexdigest()[:12]
+    return config.CACHE_DIR / f"bm25-{key}.npz"
 
 
-def _ensure_index() -> None:
-    """Build or rebuild the index if the sentinel mtime has advanced."""
-    global _last_sentinel_mtime
-    current = _sentinel_mtime()
-    if _index is None or current != _last_sentinel_mtime:
-        _build_index()
-        _last_sentinel_mtime = current
+def _load_cached(signature: str) -> "tuple[TokenIndex, list[dict[str, Any]]] | None":
+    """The saved index when it matches ``signature``; None for any other reason."""
+    try:
+        with np.load(_cache_file(), allow_pickle=False) as arrays:
+            if arrays["signature"].tobytes().decode("ascii") != signature:
+                return None
+            return TokenIndex.from_arrays(arrays), _from_bytes(arrays["docs"])
+    except FileNotFoundError:
+        return None
+    except Exception as exc:  # truncated or foreign file: rebuild over it
+        _log.warning("ignoring unreadable BM25 cache: %s: %s", type(exc).__name__, exc)
+        return None
+
+
+def _save_cached(signature: str, index: TokenIndex, docs: list[dict[str, Any]]) -> None:
+    """Best effort: a search must still answer when the cache is not writable."""
+    target = _cache_file()
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid4().hex}.tmp")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tmp.open("wb") as handle:
+            np.savez(
+                handle,
+                signature=np.frombuffer(signature.encode("ascii"), dtype=np.uint8),
+                docs=_to_bytes(docs),
+                **index.to_arrays(),
+            )
+        tmp.replace(target)
+    except OSError as exc:  # e.g. another process is reading the old file
+        _log.debug("BM25 cache not saved: %s", exc)
+        tmp.unlink(missing_ok=True)
+
+
+def _ensure_index() -> "tuple[TokenIndex | None, list[dict[str, Any]]]":
+    """The current index and its docs, loaded or rebuilt when articles changed."""
+    global _index, _docs, _signature
+    with _lock:
+        # Taken before the read, so an article written during the build makes
+        # the next search rebuild instead of being missed.
+        signature = _corpus_signature()
+        if signature != _signature:
+            cached = _load_cached(signature)
+            if cached is None:
+                records, complete = _iter_article_zones()
+                index = TokenIndex([record.pop("index_text") for record in records])
+                if not complete:
+                    return (index if records else None), records
+                _save_cached(signature, index, records)
+                cached = index, records
+            index, docs = cached
+            _index, _docs, _signature = (index if docs else None), docs, signature
+        return _index, _docs
 
 
 def invalidate() -> None:
-    """Drop the cached index so the next search rebuilds.
-
-    Called by reindex.py after a bulk re-embed so processes that share
-    the knowledge tree via a long-running server (the MCP server) pick
-    up freshly-compiled articles on their next query.
-    """
-    global _index, _docs, _last_sentinel_mtime
-    _index = None
-    _docs = []
-    _last_sentinel_mtime = None
+    """Drop the in-memory index; the next search loads or rebuilds it."""
+    global _index, _docs, _signature
+    with _lock:
+        _index = None
+        _docs = []
+        _signature = None
 
 
 def _passes_filters(
@@ -267,27 +397,25 @@ def search_articles(
     set to ``-score`` so callers that sort by ascending distance still get
     sensible ordering.
     """
-    _ensure_index()
-    if _index is None or not _docs:
+    index, docs = _ensure_index()
+    if index is None:
         return []
 
     # TokenIndex applies the tokenizer and the negative-IDF presence gate;
     # only the metadata filters are this layer's business.
-    scored: list[tuple[float, dict[str, Any]]] = []
-    for position, score in _index.rank(query):
-        doc = _docs[position]
+    out: list[dict[str, Any]] = []
+    for position, score in index.rank(query):
+        if len(out) >= limit:
+            break
+        doc = docs[position]
         meta = doc["metadata"]
         if not _passes_filters(meta, min_confidence, type_filter, zone_filter, include_quarantined):
             continue
-        scored.append((score, doc))
-
-    out: list[dict[str, Any]] = []
-    for score, doc in scored[:limit]:
         out.append({
             "id": doc["id"],
             "slug": doc["slug"],
             "text": doc["text"],
-            "metadata": doc["metadata"],
+            "metadata": meta,
             "score": score,
             "distance": -score,
         })
@@ -296,8 +424,8 @@ def search_articles(
 
 def stats() -> dict[str, int]:
     """Return a tiny summary for diagnostic tooling."""
-    _ensure_index()
+    index, docs = _ensure_index()
     return {
-        "documents": len(_docs),
-        "built": _index is not None,
+        "documents": len(docs),
+        "built": index is not None,
     }

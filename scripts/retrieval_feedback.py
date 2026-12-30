@@ -15,8 +15,8 @@ Design notes:
   events decay with a 45-day half-life so a stale "dead_end" from months
   ago doesn't permanently bury an article that has since been fixed.
 * **Zero LLM cost.** Pure file I/O and arithmetic, like ``compile_truth``.
-* **Atomic writes.** Temp-file + rename (mirrors ``utils.save_contradictions``)
-  so a crash mid-write can't corrupt the store.
+* **Atomic, locked writes** (``json_store``): a crash mid-write can't corrupt
+  the store, and two sessions can't drop each other's events.
 
 Store shape (``knowledge/retrieval-feedback.json``)::
 
@@ -42,6 +42,11 @@ import math
 import os
 from datetime import date, datetime, timezone
 from pathlib import Path
+
+try:
+    from scripts import json_store
+except ImportError:  # pragma: no cover - exercised only via CLI entrypoint
+    import json_store
 
 # Valid outcomes and the raw value each contributes to the net score.
 # ``corrected`` (the retrieved claim was wrong and had to be fixed) is a
@@ -90,15 +95,8 @@ def load(path: Path | None = None) -> dict:
 
 
 def _save(data: dict, path: Path | None = None) -> None:
-    target = _feedback_file(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     data["updated"] = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    # PID-suffixed tmp name so two concurrent writers don't collide on the
-    # same temp path (the RMW race is still possible — see _read_for_write —
-    # but at least the atomic-rename step won't clobber a sibling's tmp).
-    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(target)
+    json_store.save(_feedback_file(path), data)
 
 
 def _read_for_write(target: Path) -> dict:
@@ -173,20 +171,20 @@ def record(
 
         now = now_iso()
 
-    data = _read_for_write(_feedback_file(path))
-    outcomes = data.setdefault("outcomes", {})
-    rec = outcomes.setdefault(
-        slug, {"useful": 0, "dead_end": 0, "corrected": 0, "events": []}
-    )
-    rec[outcome] = int(rec.get(outcome, 0)) + 1
-    events = rec.setdefault("events", [])
-    events.append({"outcome": outcome, "at": now, "note": note[:280]})
-    # Keep only the newest MAX_EVENTS_PER_SLUG events (lifetime counts above
-    # are preserved regardless of trimming).
-    if len(events) > MAX_EVENTS_PER_SLUG:
-        del events[: len(events) - MAX_EVENTS_PER_SLUG]
-
-    _save(data, path)
+    with json_store.writing(_feedback_file(path)):
+        data = _read_for_write(_feedback_file(path))
+        outcomes = data.setdefault("outcomes", {})
+        rec = outcomes.setdefault(
+            slug, {"useful": 0, "dead_end": 0, "corrected": 0, "events": []}
+        )
+        rec[outcome] = int(rec.get(outcome, 0)) + 1
+        events = rec.setdefault("events", [])
+        events.append({"outcome": outcome, "at": now, "note": note[:280]})
+        # Keep only the newest MAX_EVENTS_PER_SLUG events (lifetime counts above
+        # are preserved regardless of trimming).
+        if len(events) > MAX_EVENTS_PER_SLUG:
+            del events[: len(events) - MAX_EVENTS_PER_SLUG]
+        _save(data, path)
     return rec
 
 

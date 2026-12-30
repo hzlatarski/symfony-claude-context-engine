@@ -1,4 +1,4 @@
-"""Symfony Messenger contract parser.
+r"""Symfony Messenger contract parser.
 
 Links a message class to the handler(s) that consume it and the call sites
 that dispatch it — the async equivalent of the ``fetch()`` → route edges the
@@ -28,9 +28,9 @@ including grouped ``use A\B\{X, Y};`` and relative-qualified names), so a
 handler and a producer in different files associate correctly.
 
 Known limits (documented, not silent):
-- Only messenger messages under the ``App\\Message\\`` namespace — or a class
+- Only messenger messages under the ``App\Message\`` namespace — or a class
   that actually has a handler — are tracked as producers. This keeps Symfony
-  EventDispatcher ``->dispatch(new App\\Event\\...)`` calls out of the orphan
+  EventDispatcher ``->dispatch(new App\Event\...)`` calls out of the orphan
   list; the app dispatches domain events through the same method name.
 - ``->dispatch($variable)`` (non-literal) is not resolved. Those sites are
   counted in ``stats.unresolved_dispatch`` (which may include EventDispatcher
@@ -43,6 +43,8 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+
+from . import FileMemo, scan_files
 
 _MESSAGE_NAMESPACE = "App\\Message\\"
 
@@ -227,11 +229,12 @@ def _enclosing_class(content: str, pos: int, current_ns: str) -> str:
     return _fqcn(current_ns, last.group(1)) if last else ""
 
 
-def _parse_content(content: str, rel_path: str) -> tuple[list[dict], list[dict]]:
-    """Parse one PHP file's text into (handlers, producers).
+def _parse_content(content: str, rel_path: str) -> tuple[list[dict], list[dict], int]:
+    """Parse one PHP file's text into (handlers, producers, unresolved).
 
     handlers:  {message_fqcn, message_short, handler_class, handler_method, file, line, confidence}
     producers: {message_fqcn, message_short, file, line, via, confidence}
+    unresolved: number of ``dispatch($variable)`` calls
     """
     blanked = _blank_comments(content)
 
@@ -314,7 +317,17 @@ def _parse_content(content: str, rel_path: str) -> tuple[list[dict], list[dict]]
             "confidence": 1.0,
         })
 
-    return handlers, producers
+    return handlers, producers, len(_DISPATCH_VAR_RE.findall(blanked))
+
+
+def _parse_file(source: bytes, rel: str) -> tuple[list[dict], list[dict], int]:
+    if b"AsMessageHandler" not in source and b"dispatch" not in source:
+        return [], [], 0
+    content = source.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    return _parse_content(content, f"src/{rel}")
+
+
+_memo: FileMemo[tuple[list[dict], list[dict], int]] = FileMemo()
 
 
 def parse(project_root: Path) -> dict:
@@ -331,27 +344,17 @@ def parse(project_root: Path) -> dict:
         }
     """
     src_dir = project_root / "src"
-    php_files = sorted(src_dir.rglob("*.php")) if src_dir.is_dir() else []
-
     all_handlers: list[dict] = []
     all_producers: list[dict] = []
     unresolved_dispatch = 0
 
-    for path in php_files:
-        rel_path = path.relative_to(project_root).as_posix()
-        try:
-            content = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if "AsMessageHandler" not in content and "dispatch" not in content:
-            continue
-        handlers, producers = _parse_content(content, rel_path)
+    for _rel, (handlers, producers, unresolved) in _memo.read(
+        src_dir, scan_files(src_dir, ".php"), _parse_file,
+    ):
         all_handlers.extend(handlers)
         all_producers.extend(producers)
-        # Count variable (non-literal) dispatches so the resolver's blind spot
-        # is visible. Uses the dispatch regex directly (no window heuristic), so
-        # a deeply-indented literal `new X()` is never double-counted.
-        unresolved_dispatch += len(_DISPATCH_VAR_RE.findall(_blank_comments(content)))
+        # Variable (non-literal) dispatches are the resolver's blind spot.
+        unresolved_dispatch += unresolved
 
     handled_fqcns = {h["message_fqcn"] for h in all_handlers}
 
@@ -404,13 +407,3 @@ def parse(project_root: Path) -> dict:
         },
     }
 
-
-def summary(project_root: Path) -> str:
-    """Short one-line summary for session-start context."""
-    result = parse(project_root)
-    s = result["stats"]
-    return (
-        f"{s['total_messages']} messages, {s['total_handlers']} handlers, "
-        f"{s['total_producer_sites']} producer sites "
-        f"({s['unhandled']} unhandled, {s['undispatched']} undispatched)"
-    )

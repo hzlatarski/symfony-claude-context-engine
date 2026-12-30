@@ -156,8 +156,8 @@ def test_duplicate_src_anchors_dedupe_edges(tmp_path):
 def test_call_graph_symbols_and_classes_become_nodes(tmp_path):
     call_graph = {
         "symbols": {
-            "App\\Service\\Foo::bar": {"file": "src/Service/Foo.php", "line": 10, "class": "App\\Service\\Foo"},
-            "App\\Service\\Baz::qux": {"file": "src/Service/Baz.php", "line": 5, "class": "App\\Service\\Baz"},
+            "App\\Service\\Foo::bar": {"file": "src/Service/Foo.php", "line": 10},
+            "App\\Service\\Baz::qux": {"file": "src/Service/Baz.php", "line": 5},
         },
         "edges": [
             {"from": "App\\Service\\Foo::bar", "to": "App\\Service\\Baz::qux", "kind": "call", "confidence": 1.0, "evidence": "$this->baz->qux()"},
@@ -186,7 +186,7 @@ def test_unresolved_fetch_placeholder_edges_are_skipped(tmp_path):
     """An unresolved JS fetch() edge must not become a malformed symbol: node."""
     call_graph = {
         "symbols": {
-            "js:arena::connect": {"file": "assets/controllers/arena_controller.js", "class": ""},
+            "js:arena::connect": {"file": "assets/controllers/arena_controller.js"},
         },
         "edges": [
             {"from": "js:arena::connect", "to": "fetch:POST /api/session", "kind": "call", "confidence": 0.7},
@@ -199,3 +199,17 @@ def test_unresolved_fetch_placeholder_edges_are_skipped(tmp_path):
     assert not any("fetch:" in nid for nid in result["nodes"])
     # The dead edge is dropped entirely.
     assert result["edges"] == []
+
+
+def test_edited_article_replaces_what_the_graph_had_from_it(tmp_path):
+    empty = {"symbols": {}, "edges": [], "classes": {}}
+    (tmp_path / "concepts").mkdir()
+    article = tmp_path / "concepts" / "a.md"
+    article.write_text("[src:src/Old.php]", encoding="utf-8")
+    unified_graph.build(call_graph=empty, knowledge_root=tmp_path)
+    article.write_text("---\ntitle: New title\n---\n[src:src/New.php]", encoding="utf-8")
+
+    result = unified_graph.build(call_graph=empty, knowledge_root=tmp_path)
+
+    assert result["nodes"]["article:concepts/a"]["label"] == "New title"
+    assert [e["to"] for e in result["edges"]] == ["file:src/New.php"]

@@ -100,3 +100,25 @@ def test_load_or_compute_recomputes_when_graph_signature_changes(tmp_path):
     graph2 = _make_graph(["A", "B", "C"], [("A", "B"), ("B", "C")])
     result = communities.load_or_compute(graph2, cache_path=cache, seed=42)
     assert any("C" in c["members"] for c in result)
+
+
+def test_callers_with_another_min_size_share_the_cache(tmp_path, monkeypatch):
+    graph = _make_graph(["A", "B", "C", "X", "Y"], [("A", "B"), ("B", "C"), ("C", "A"), ("X", "Y")])
+    cache = tmp_path / "communities.json"
+    assert [c["size"] for c in communities.load_or_compute(graph, cache_path=cache)] == [3, 2]
+    monkeypatch.setattr(communities, "detect", lambda *a, **k: 1 / 0)
+
+    assert [c["size"] for c in communities.load_or_compute(graph, cache_path=cache, min_size=3)] == [3]
+
+
+def test_damaged_cache_is_computed_again(tmp_path):
+    graph = _make_graph(["A", "B"], [("A", "B")])
+    cache = tmp_path / "communities.json"
+    for text in ("[]", "null", "{", '{"signature": 1}'):
+        cache.write_text(text, encoding="utf-8")
+        assert len(communities.load_or_compute(graph, cache_path=cache)) == 1
+
+
+def test_label_names_the_best_connected_members():
+    graph = _make_graph(["d", "c", "b", "hub"], [("d", "hub"), ("c", "hub"), ("b", "hub")])
+    assert communities.detect(graph)[0]["label"] == "hub / b / c"

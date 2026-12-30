@@ -3,7 +3,7 @@
 Run alongside ``viewer.py`` to keep both the article vector store and
 the codebase chunk store live as you edit. SocratiCode has a similar
 "watch" subprocess; the design here is the same idea adapted for the
-two-store layout: changes under ``knowledge/concepts/`` and
+two-store layout: changes under the article folders and
 ``knowledge/daily/`` route through the article + daily reindexer, and
 changes under the project's source globs route through
 ``index_codebase.reindex_single``.
@@ -15,14 +15,12 @@ Usage:
 Architecture:
     1. ``watchdog.Observer`` produces fs events on a worker thread.
     2. Each event is filtered to a known kind (article / daily /
-       codebase) and pushed onto a deque.
-    3. A debounce thread drains the deque after ``DEBOUNCE_SECONDS`` of
-       quiet, then issues the appropriate reindex call.
+       codebase) and collected in a set.
+    3. A timer issues the appropriate reindex calls after
+       ``DEBOUNCE_SECONDS`` of quiet.
 
-Why standalone (not embedded in the MCP server): the MCP servers are
-short-lived per-request processes — embedding a watcher there would
-either restart it on every tool call (wasteful) or leak threads across
-calls (bug-prone). A separate process owns its lifecycle cleanly.
+Why standalone (not embedded in the MCP server): every open Claude session
+has its own MCP server, so each of them would index the same change.
 """
 from __future__ import annotations
 
@@ -30,8 +28,6 @@ import argparse
 import logging
 import sys
 import threading
-import time
-from collections import deque
 from pathlib import Path
 from typing import Callable
 
@@ -44,6 +40,8 @@ for _p in (str(_ROOT), str(_HERE)):
         sys.path.insert(0, _p)
 
 import config  # noqa: E402
+from parsers import code_root  # noqa: E402
+from utils import ARTICLE_ROOTS  # noqa: E402
 
 # Debounce window — the typical "save → autoformat → save" pattern in
 # IDEs fires several events within ~500ms, so 2s is comfortably above
@@ -79,19 +77,15 @@ def _classify(path: Path) -> str | None:
         if suffix != ".md":
             return None
         first = rel_to_kb.parts[0] if rel_to_kb.parts else ""
-        if first == "concepts":
+        if first in ARTICLE_ROOTS:
             return "article"
         if first == "daily":
             return "daily"
         return None  # other knowledge subtrees (research, ingest checkpoints)
 
-    # Codebase: must be a supported extension AND inside one of the
-    # walked source dirs (covered by index_codebase's exclude rules).
-    from index_codebase import _supported_extensions
+    from index_codebase import is_source_file
 
-    if suffix in _supported_extensions():
-        return "codebase"
-    return None
+    return "codebase" if is_source_file(path) else None
 
 
 class _DebouncedReindexer:
@@ -177,9 +171,9 @@ def _watch_paths() -> list[Path]:
     paths: list[Path] = []
     if config.KNOWLEDGE_DIR.exists():
         paths.append(config.KNOWLEDGE_DIR)
-    project_root = config.PROJECT_ROOT
+    root = code_root(config.PROJECT_ROOT)
     for sub in ("src", "assets", "templates", "config"):
-        d = project_root / sub
+        d = root / sub
         if d.exists():
             paths.append(d)
     return paths
@@ -210,15 +204,17 @@ def main() -> int:
         def on_any_event(self, event):
             if event.is_directory:
                 return
-            # `closed`/`opened` events fire on macOS but carry no payload
-            # we care about; rely on `created`/`modified`/`moved`.
-            if event.event_type not in {"created", "modified", "moved"}:
+            # `closed`/`opened` events carry nothing we care about.
+            if event.event_type not in {"created", "modified", "moved", "deleted"}:
                 return
-            target = event.dest_path if event.event_type == "moved" else event.src_path
-            kind = _classify(Path(target))
-            if kind is None:
-                return
-            debouncer.submit(kind, Path(target))
+            # A move takes a file away from one path and puts it at another.
+            targets = [event.src_path]
+            if event.event_type == "moved":
+                targets.append(event.dest_path)
+            for target in map(Path, targets):
+                kind = _classify(target)
+                if kind is not None:
+                    debouncer.submit(kind, target)
 
     observer = Observer()
     handler = Handler()

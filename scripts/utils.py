@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -17,9 +18,7 @@ from config import (
     CONCEPTS_DIR,
     CONNECTIONS_DIR,
     DAILY_DIR,
-    INDEX_FILE,
     KNOWLEDGE_DIR,
-    LOG_FILE,
     QA_DIR,
     SOURCES_FILE,
     STATE_FILE,
@@ -84,22 +83,6 @@ def _merge_state(current: dict, incoming: dict) -> dict:
     return merged
 
 
-def _atomic_write_state(path: Path, state: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(
-        f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    )
-    try:
-        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
-            json.dump(state, handle, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
 def update_state(
     mutator: Callable[[dict], object],
     state_file: Path | None = None,
@@ -110,7 +93,7 @@ def update_state(
     with lock:
         state = load_state(path)
         mutator(state)
-        _atomic_write_state(path, state)
+        atomic_write_text(path, json.dumps(state, indent=2) + "\n")
         return state
 
 
@@ -201,9 +184,71 @@ def save_contradictions(slugs: set[str], path: Path | None = None) -> None:
 
 # ── File hashing ──────────────────────────────────────────────────────
 
+def content_hash(data: bytes) -> str:
+    """SHA-256 of ``data`` (first 16 hex chars)."""
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
 def file_hash(path: Path) -> str:
     """SHA-256 hash of a file (first 16 hex chars)."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    return content_hash(path.read_bytes())
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Replace ``path`` in one step, so no reader ever sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _replace_file(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def rewrite_text(path: Path, text: str) -> None:
+    """Replace the text of an existing file in one step, keeping its line ends."""
+    if b"\r\n" in path.read_bytes():
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    atomic_write_text(path, text)
+
+
+def _replace_file(source: Path, target: Path) -> None:
+    """``os.replace``, waiting out a reader that has ``target`` open on Windows."""
+    for wait in (0.05, 0.1, 0.2, 0.4):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            time.sleep(wait)
+    os.replace(source, target)
+
+
+def cli_failure_detail(result, limit: int | None = 500) -> str:
+    """What a failed ``claude`` call said, stdout first. ``limit=None`` keeps all of it.
+
+    The CLI prints the reason ("Prompt is too long", "You've hit your session
+    limit") on stdout and unrelated warnings on stderr. Showing only the first
+    non-empty stream hid the real reason behind those warnings.
+    """
+    streams = ((result.stdout or "").strip(), (result.stderr or "").strip())
+    return " | ".join(text for text in streams if text)[:limit]
+
+
+_USAGE_LIMIT_RE = re.compile(
+    r"hit your (?:\w+ ){0,2}limit|usage limit reached", re.IGNORECASE
+)
+
+
+def hit_usage_limit(result) -> bool:
+    """True when a failed ``claude`` call means "try again later", not "bad input".
+
+    Looks at everything the call printed: a few long warnings in front of the
+    reason would push it out of the shortened text that goes to the log.
+    """
+    return _USAGE_LIMIT_RE.search(cli_failure_detail(result, limit=None)) is not None
 
 
 def make_stdout_unicode_safe() -> None:
@@ -227,15 +272,6 @@ def make_stdout_unicode_safe() -> None:
 
 
 # ── Slug / naming ─────────────────────────────────────────────────────
-
-def slugify(text: str) -> str:
-    """Convert text to a filename-safe slug."""
-    text = text.lower().strip()
-    text = re.sub(r"[^\w\s-]", "", text)
-    text = re.sub(r"[\s_]+", "-", text)
-    text = re.sub(r"-+", "-", text)
-    return text.strip("-")
-
 
 def slugify_chunk_id(source_rel: str, section_title: str) -> str:
     """Stable id for a daily-log chunk.
@@ -452,7 +488,9 @@ def extract_typed_wikilinks(content: str) -> list[tuple[str, str | None]]:
 
 
 def wiki_article_exists(link: str) -> bool:
-    """Check if a wikilinked article exists on disk."""
+    """Check if a wikilinked article exists on disk, inside the knowledge base."""
+    if ".." in link.replace("\\", "/").split("/"):
+        return False
     path = KNOWLEDGE_DIR / f"{link}.md"
     return path.exists()
 
@@ -463,19 +501,33 @@ def extract_source_anchors(content: str) -> list[str]:
     Anchors are used by lint.py to verify that cited sources still exist.
     Returns the raw path (relative to the knowledge root or project root)
     for each anchor occurrence. Returns an empty list if no anchors are found.
+    Anchors in HTML comments are skipped: ``lint --fix`` comments a broken one
+    out, and counting it would report it again on every run.
     """
-    return re.findall(r"\[src:([^\]]+)\]", content)
+    return re.findall(r"\[src:([^\]]+)\]", _HTML_COMMENT_RE.sub("", content))
 
 
-def verify_source_anchor(anchor: str) -> bool:
-    """Check whether a [src:...] anchor points to an existing file.
+def known_source_keys() -> set[str]:
+    """``<group>/<file>`` of every source that ingest knows, past or present."""
+    state = load_state()
+    keys = {*state.get("ingested_sources", {}), *state.get("failed_sources", {})}
+    for group in load_sources_config():
+        keys.update(f"{group.id}/{path.name}" for path in resolve_source_files(group))
+    return keys
+
+
+def verify_source_anchor(anchor: str, source_keys: set[str] = frozenset()) -> bool:
+    """Check whether a [src:...] anchor points to an existing source.
 
     Anchors may be relative to KNOWLEDGE_DIR (daily/ logs, sources/ drops),
-    the outer project root (sources/... referenced in sources.yaml), or the
-    memory-compiler directory itself (local docs). Checks all three candidate
-    roots for v1.
+    the outer project root, or the memory-compiler directory itself (local
+    docs). ``sources/<group>/<file>`` is what ingest tells the model to write
+    and is no path at all, so it is looked up in ``source_keys``.
     """
     from config import PROJECT_ROOT
+
+    if anchor.removeprefix("sources/") in source_keys and anchor.startswith("sources/"):
+        return True
 
     candidates = [
         KNOWLEDGE_DIR / anchor,
@@ -486,64 +538,6 @@ def verify_source_anchor(anchor: str) -> bool:
 
 
 # ── Wiki content helpers ──────────────────────────────────────────────
-
-_EMPTY_INDEX = (
-    "# Knowledge Base Index\n\n| Article | Summary | Compiled From | Updated |\n"
-    "|---------|---------|---------------|---------|"
-)
-
-
-def read_wiki_index(compact: bool = False) -> str:
-    """Read the knowledge base index file.
-
-    ``compact=True`` drops the Summary and Compiled-From columns, keeping only
-    the article link and its updated date.
-
-    Why that matters: the full index grows ~530 bytes per article, so at 651
-    articles it reached 338 KB (~86k tokens) — 84% of the ingest prompt, which
-    pushed the whole thing past the model's context window. The CLI then
-    returned "Prompt is too long" and every ingest silently produced nothing
-    (see ingest.ingest_source_file). Callers that only need the *names* of
-    existing articles — to pick wikilink targets and to prefer UPDATE over
-    CREATE — should pass ``compact=True``; the dedup pre-flight already
-    supplies full detail for the handful of genuinely similar articles.
-    """
-    if not INDEX_FILE.exists():
-        return _EMPTY_INDEX
-
-    text = INDEX_FILE.read_text(encoding="utf-8")
-    if not compact:
-        return text
-
-    out: list[str] = []
-    for line in text.splitlines():
-        stripped = line.removeprefix("﻿").strip()
-        # Pull the article link out with a regex rather than splitting the row
-        # on "|": an aliased wikilink ([[slug|Label]]) or a summary containing a
-        # pipe would shift the columns and silently truncate the link.
-        link = re.search(r"\[\[[^\]]+\]\]", stripped)
-        if stripped.startswith("|") and stripped.endswith("|") and link:
-            updated = stripped.rstrip("|").rsplit("|", 1)[-1].strip()
-            out.append(f"| {link.group(0)} | {updated} |")
-            continue
-        out.append(line)
-    return "\n".join(out)
-
-
-def read_all_wiki_content() -> str:
-    """Read index + all wiki articles into a single string for context."""
-    parts = [f"## INDEX\n\n{read_wiki_index()}"]
-
-    for subdir in [CONCEPTS_DIR, CONNECTIONS_DIR, QA_DIR]:
-        if not subdir.exists():
-            continue
-        for md_file in sorted(subdir.glob("*.md")):
-            rel = md_file.relative_to(KNOWLEDGE_DIR)
-            content = md_file.read_text(encoding="utf-8")
-            parts.append(f"## {rel}\n\n{content}")
-
-    return "\n\n---\n\n".join(parts)
-
 
 def list_wiki_articles() -> list[Path]:
     """List all wiki article files."""
@@ -651,12 +645,6 @@ def embed_daily_file(daily_path: Path, force: bool = False) -> int:
 
     ``force`` embeds the stored chunks again too.
 
-    Requires ``scripts/chunk_daily.py`` (Task 5 of the steal-list plan).
-    Raises ``ModuleNotFoundError(name='chunk_daily')`` if called before
-    Task 5 lands — callers that need to tolerate the missing module
-    should catch that specific exception. ``reindex.main()`` already
-    handles it gracefully with a stderr hint.
-
     Kept here alongside ``embed_article_file`` so both embedding paths
     share one home.
     """
@@ -682,19 +670,7 @@ def embed_daily_file(daily_path: Path, force: bool = False) -> int:
     return len(chunks)
 
 
-# ── Index helpers ─────────────────────────────────────────────────────
-
-def count_inbound_links(target: str, exclude_file: Path | None = None) -> int:
-    """Count how many wiki articles link to a given target."""
-    count = 0
-    for article in list_wiki_articles():
-        if article == exclude_file:
-            continue
-        content = article.read_text(encoding="utf-8")
-        if f"[[{target}]]" in content:
-            count += 1
-    return count
-
+# ── Article statistics ────────────────────────────────────────────────
 
 def get_article_word_count(path: Path) -> int:
     """Count words in an article, excluding YAML frontmatter."""
@@ -706,8 +682,3 @@ def get_article_word_count(path: Path) -> int:
             content = content[end + 3:]
     return len(content.split())
 
-
-def build_index_entry(rel_path: str, summary: str, sources: str, updated: str) -> str:
-    """Build a single index table row."""
-    link = rel_path.replace(".md", "")
-    return f"| [[{link}]] | {summary} | {sources} | {updated} |"

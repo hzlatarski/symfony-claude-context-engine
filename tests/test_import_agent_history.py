@@ -235,3 +235,23 @@ def test_registry_has_builtin_adapters():
     adapter = agent_adapters.get_adapter("codex")
     assert callable(adapter.parse)
     assert callable(adapter.default_store)
+
+
+def test_imported_sessions_hold_no_credentials(tmp_path):
+    from types import SimpleNamespace
+
+    session = iah.AgentSession(
+        agent="fake", session_id="s1", cwd="/x", started_at="2026-06-15T10:00:00Z",
+        turns=[{"ts": "", "role": "user", "text": "run with DB_PASSWORD=hunter2hunter2"}],
+    )
+    (tmp_path / "one.jsonl").write_text("{}\n", encoding="utf-8")
+    adapter = SimpleNamespace(
+        default_store=lambda: tmp_path, glob="*.jsonl", parse=lambda _lines: session)
+    registry = SimpleNamespace(get_adapter=lambda _name: adapter)
+
+    out = tmp_path / "out"
+    iah._import_for_agent("fake", registry, None, None, None, out, None, False)
+
+    (written,) = out.iterdir()
+    text = written.read_text(encoding="utf-8")
+    assert "DB_PASSWORD=[REDACTED]" in text and "hunter2" not in text

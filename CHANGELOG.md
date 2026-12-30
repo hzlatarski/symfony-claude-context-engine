@@ -4,6 +4,84 @@ All notable changes to the Claude Context Engine — Symfony Edition are tracked
 
 The version recorded in `VERSION` at the repo root is the source of truth. The `check_update.py` helper compares it against `https://raw.githubusercontent.com/hzlatarski/symfony-claude-context-engine/main/VERSION` to surface upgrade prompts.
 
+## [0.17.1] — 2026-12-29
+
+### Security
+
+- Links that give access by themselves are removed from the tool drawer, the daily log and imported sessions too: signed S3, Google Storage, CloudFront and Azure links (the signature), and Slack, Discord, Teams, Zapier and Telegram bot links (the secret path).
+- Also missed before: links in PHP JSON (`https:\/\/`), names in markdown such as `**Password:**`, the rest of a password after `&` or `;`, and PGP private keys.
+
+## [0.17.0] — 2026-12-29
+
+A read of the whole code base, with measurements before and after. Search results, call-graph edges and article content are the same as in 0.16.1, except where a defect below says otherwise. No reindex is needed.
+
+### Upgrade notes
+
+- `upgrade.py` does everything that is required. Restart the project's Claude Code sessions afterwards: running MCP servers keep the old code, and a search in one of them can fail until then.
+- Recommended once per project: `python install.py --config-only`. It makes hooks work from subfolders and starts the MCP servers without a second `uv` process each. `upgrade.py` never edits `.claude/settings.json` or `~/.claude.json` itself.
+- Sessions that were given up on (`*.exhausted` files) can be tried again: `python scripts/flush.py --requeue-exhausted`. This starts model runs.
+
+- **From this version on, `upgrade.py` leaves an install with work of its own alone**: another branch, commits that are not on the remote, or uncommitted files. It stops with exit code 5. `--replace-local` upgrades it anyway and keeps that work on a backup branch and in a stash. The upgrade *to* 0.17.0 is still done by the old script, which stashes and resets.
+
+### Faster
+
+- **Prompt hook.** A "why" question took 8–21 s with a 12 s limit, so its answer was often thrown away; now about 5–6 s, and at 9 s it sends what is ready. A long paste took over 25 s; now 1.4–6 s.
+- **Keyword search.** The index is saved in `.cache/` and loaded in 0.06 s instead of being rebuilt in 1.4 s by every new process. Scores are unchanged (150 queries compared).
+- **Code search.** One loaded model per process instead of one per query: 30–50 ms instead of 300–900 ms.
+- **Code map.** An edit re-reads one file, not the project: the unified graph answers again in 0.04 s instead of 3.4 s, and hotspots after a commit in 0.4 s instead of 6 s.
+- **Session start** in 0.15 s; the update check no longer starts a second Python.
+- **Compile and ingest prompts** are less than half as long: article names come from disk instead of the index table, compiled truth and maintenance docs.
+- **Lint and crosslink**: the orphan check takes 0.2 s instead of 4 min, `crosslink.py` 30 s instead of 20 min.
+- **Viewer**: the article list opens in 0.03 s instead of 1.4 s, in pages of 100. The speech model loads with the voice page.
+
+### Fixed — session capture
+
+- **Sessions were given up on because of locks.** Every hook started one process per waiting job; they fought for the vector-store lock and each timeout cost an attempt. One worker now works through the queue, and a busy lock or a used-up usage limit costs no attempt.
+- A failed transcript index no longer repeats the summary, and a failed summary no longer hides the transcript from `search_raw_daily`.
+- No turn is summarized twice when several jobs of one session wait, when the worker dies after the entry is written, or when the cursor file is locked for a moment. The last one made every session start over.
+- A damaged queue record is set aside instead of stopping the queue, and cannot name a file outside it.
+- A log entry that follows the word `FLUSH_OK` was thrown away.
+
+### Fixed — compile, ingest, lint
+
+- **Failed runs were recorded as compiled** on files with Windows line ends, because the before/after comparison always saw a difference.
+- A usage limit stops the batch and costs no attempt. Entries added to a log during its compile are picked up by the next one.
+- `lint.py --fix` commented out valid `sources/<group>/<file>` anchors.
+- Article slugs are checked before a file is read or repaired: a wikilink such as `[[concepts/../../notes]]` made `lint.py --fix` edit a file outside the knowledge base.
+- `lint.py --fix`, `crosslink.py --apply` and `query.py --file-back` wait for a running compile or ingest. Before, one could overwrite what the other had just written.
+- A contradiction check that gets no usable answer keeps the quarantine instead of clearing it.
+- `ingest.py` said "up to date" about source files it had given up on. It names them now and exits with 1.
+
+### Fixed — search
+
+- Vector search went by the quarantine flag stored when an article was embedded, so an article flagged or released later was treated as before.
+- An index or code graph built while a file was locked is not kept, so the file is not missing until the next edit.
+
+### Fixed — code map
+
+- Invokable controllers (`#[Route]` above the class), several actions on one path, localized paths, class-level name prefixes and nullable or nullsafe calls were missing from routes and call graph.
+- `impact_of_change` counts a changed controller action itself, and says so when a git ref does not exist instead of reporting "no impact".
+
+### Fixed — upgrade and install
+
+- **`upgrade.py`** fetches first, so an offline run changes nothing; keeps unpushed commits on a `backup/pre-upgrade-…` branch; prints how to get a stash back on every way out; and shows what a migration prints. An upgrade that failed half-way is offered again at the next session start, and completed.
+- **`check_update.py`**: one project's check hid a new release from all other projects for six hours.
+- **`install.py`** stops on a settings file it cannot parse instead of replacing it, repairs its own hook instead of the first one in the group, keeps `env` in an MCP entry, and names the servers in `CLAUDE.md` as it registers them.
+
+### Fixed — viewer and voice
+
+- Another web site open in the same browser could read the viewer through DNS rebinding and start model runs. Requests with a foreign Host or Origin are refused.
+- Articles quarantined in `contradictions.json` are shown as quarantined; an empty confidence filter no longer returns an error.
+- Whisper tray: the hotkey works again after Stop or Cancel, hold mode works, Cancel prevents the paste, and a missing microphone no longer freezes the app. A text is pasted into the window it was recorded for, or stays on the clipboard.
+
+### Security
+
+- **Credentials are removed before anything is written under `knowledge/`** (tool drawer, daily log, imported sessions), because projects commit that folder. `scripts/redact.py` replaces keys, tokens, passwords in URLs and values of names like `DB_PASSWORD` with `[REDACTED]`. It does not clean files that exist already, and the raw transcript archive stays as it is.
+
+### Removed
+
+- The packages `rank-bm25`, `scipy` and `tzdata`, and unused code (`notify.py`, the on-disk call-graph cache). `communities.json` and `salience.json` moved from `knowledge/` to `.cache/`; the old files can be deleted.
+
 ## [0.16.1] — 2026-12-29
 
 ### Fixed

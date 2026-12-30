@@ -299,8 +299,7 @@ def format_report(report: dict[str, Any]) -> str:
     if len(report["by_question_type"]) > 1:
         lines.extend(["", "  by question type", "  " + "-" * 68])
         for name, stats in report["by_question_type"].items():
-            headline = next((k for k in stats if k.startswith("recall@5")), None)
-            value = f"{stats[headline]:.4f}" if headline else "n/a"
+            value = f"{stats['recall@5']:.4f}" if "recall@5" in stats else "n/a"
             lines.append(f"  {name:<34} n={stats['questions']:<5} recall@5={value}")
     lines.append("")
     return "\n".join(lines)

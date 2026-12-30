@@ -13,10 +13,15 @@ Public surface:
 """
 from __future__ import annotations
 
+import hashlib
+import json
+from pathlib import Path
+
 # Bump whenever ``detect`` changes what it treats as "the graph" or how it
 # partitions it. Mixed into the cache signature — see signature().
 # 2: parallel edges are deduplicated (v1 fed Leiden the raw multigraph).
-PARTITION_VERSION = 2
+# 3: labels name the best-connected members (v2 took the shortest names).
+PARTITION_VERSION = 3
 
 
 def detect(graph: dict, *, seed: int = 42, min_size: int = 2) -> list[dict]:
@@ -76,9 +81,9 @@ def detect(graph: dict, *, seed: int = 42, min_size: int = 2) -> list[dict]:
         if len(member_indices) < min_size:
             continue
         members = [node_ids[i] for i in member_indices]
-        hub_idx = max(member_indices, key=lambda i: degrees[i])
-        hub_node = node_ids[hub_idx]
-        member_labels = [graph["nodes"][nid].get("label", nid) for nid in members]
+        central = sorted(member_indices, key=lambda i: (-degrees[i], node_ids[i]))
+        hub_node = node_ids[central[0]]
+        member_labels = [graph["nodes"][node_ids[i]].get("label", node_ids[i]) for i in central]
         results.append({
             "members": members,
             "hub_node": hub_node,
@@ -94,23 +99,12 @@ def detect(graph: dict, *, seed: int = 42, min_size: int = 2) -> list[dict]:
 
 
 def label_for(node_labels: list[str]) -> str:
-    """Build a deterministic community label from member labels.
+    """Name a community after its first three distinct labels, best-connected first.
 
-    Picks the 3 shortest non-empty labels (proxy for "most central
-    concept names") joined with " / ". If the community has fewer than
-    3 labels, joins what's available. Never returns empty — falls back
-    to ``"unlabeled"`` if all labels are empty.
+    Never returns empty — falls back to ``"unlabeled"`` if all labels are empty.
     """
-    cleaned = [lbl for lbl in node_labels if lbl]
-    if not cleaned:
-        return "unlabeled"
-    cleaned.sort(key=len)
-    return " / ".join(cleaned[:3])
-
-
-import hashlib
-import json
-from pathlib import Path
+    distinct = list(dict.fromkeys(label for label in node_labels if label))
+    return " / ".join(distinct[:3]) or "unlabeled"
 
 
 def signature(graph: dict, *, seed: int) -> str:
@@ -143,31 +137,36 @@ def signature(graph: dict, *, seed: int) -> str:
 
 
 def load_or_compute(graph: dict, *, cache_path: Path, seed: int = 42, min_size: int = 2) -> list[dict]:
-    """Return communities for ``graph``, loading from ``cache_path`` when the
-    graph signature matches.
+    """Return the communities of ``graph`` with at least ``min_size`` members.
+
+    ``cache_path`` holds the full partition (size 2 and up), so callers with
+    different sizes share one file. A missing, damaged or outdated cache is
+    recomputed.
 
     Cache file shape:
-        ``{"signature": "<sha1>", "seed": 42, "min_size": 2,
-           "communities": [<community records>]}``
+        ``{"signature": "<sha1>", "seed": 42, "communities": [<records>]}``
     """
+    if min_size < 2:
+        return detect(graph, seed=seed, min_size=min_size)
     cache_path = Path(cache_path)
     sig = signature(graph, seed=seed)
+    communities = _load(cache_path, sig)
+    if communities is None:
+        communities = detect(graph, seed=seed)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps({"signature": sig, "seed": seed, "communities": communities}),
+            encoding="utf-8",
+        )
+    return [c for c in communities if c["size"] >= min_size]
 
-    if cache_path.exists():
-        try:
-            data = json.loads(cache_path.read_text(encoding="utf-8"))
-            if data.get("signature") == sig and data.get("min_size") == min_size:
-                return data["communities"]
-        except (json.JSONDecodeError, KeyError):
-            pass  # corrupt cache — recompute
 
-    result = detect(graph, seed=seed, min_size=min_size)
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(
-        json.dumps(
-            {"signature": sig, "seed": seed, "min_size": min_size, "communities": result},
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    return result
+def _load(cache_path: Path, sig: str) -> list[dict] | None:
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        # Files of older versions hold one min_size only.
+        if data["signature"] != sig or "min_size" in data:
+            return None
+        return [c for c in data["communities"] if c["size"] >= 2]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None

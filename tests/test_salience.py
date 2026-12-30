@@ -460,3 +460,13 @@ def test_render_scope_filters_presentation_only():
     out = salience.render(report, scope="article")
     assert "### Code" not in out
     assert "### Articles" in out
+
+
+def test_node_betweenness_from_edges_equals_the_direct_one():
+    import igraph as ig
+
+    graph = ig.Graph(
+        n=9, edges=[(0, 1), (1, 2), (2, 3), (3, 4), (4, 1), (2, 5), (6, 7)], directed=False,
+    )
+    derived = salience._node_betweenness(graph, graph.edge_betweenness())
+    assert derived == [round(value, 6) for value in graph.betweenness()]

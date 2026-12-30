@@ -19,10 +19,13 @@ import json
 from typing import Any
 
 import chroma_client
+import embedder
 from config import CHROMA_COLLECTION_CODEBASE
 
 _lock = chroma_client.lock
 CHROMA_UPSERT_BATCH_SIZE = 256
+# On the path of a new chunk until all chunks of its file are written.
+_PENDING_SUFFIX = "::pending-replacement"
 
 
 def _get_client():
@@ -33,6 +36,7 @@ def _codebase_collection():
     return _get_client().get_or_create_collection(
         name=CHROMA_COLLECTION_CODEBASE,
         metadata={"hnsw:space": "cosine"},
+        embedding_function=embedder.SharedMiniLM(),
     )
 
 
@@ -62,23 +66,33 @@ def delete_chunks_for_file(rel_path: str) -> None:
 
 def _upsert_prepared_chunks(
     prepared: list[tuple[str, str, dict[str, Any]]],
+    vectors: dict[str, Any],
 ) -> None:
+    """Write chunks. A text with a vector in ``vectors`` is not embedded again."""
     collection = _codebase_collection()
-    for start in range(0, len(prepared), CHROMA_UPSERT_BATCH_SIZE):
-        batch = prepared[start : start + CHROMA_UPSERT_BATCH_SIZE]
-        collection.upsert(
-            ids=[item[0] for item in batch],
-            documents=[item[1] for item in batch],
-            metadatas=[item[2] for item in batch],
-        )
+    moved = [item for item in prepared if item[1] in vectors]
+    new = [item for item in prepared if item[1] not in vectors]
+    for items, embedded in ((moved, True), (new, False)):
+        for start in range(0, len(items), CHROMA_UPSERT_BATCH_SIZE):
+            batch = items[start : start + CHROMA_UPSERT_BATCH_SIZE]
+            collection.upsert(
+                ids=[item[0] for item in batch],
+                documents=[item[1] for item in batch],
+                metadatas=[item[2] for item in batch],
+                embeddings=[vectors[item[1]] for item in batch] if embedded else None,
+            )
 
 
 def replace_chunks_for_file(
     rel_path: str,
     chunks: list[dict[str, Any]],
 ) -> None:
-    """Replace one file only after its complete new generation is staged."""
-    pending_path = f"{rel_path}::pending-replacement"
+    """Replace one file only after its complete new generation is staged.
+
+    A chunk that did not change is not touched, and one that only moved (new
+    line numbers) keeps its vector.
+    """
+    pending_path = f"{rel_path}{_PENDING_SUFFIX}"
     prepared: list[tuple[str, str, dict[str, Any]]] = []
     for chunk in chunks:
         text = chunk["text"]
@@ -104,43 +118,29 @@ def replace_chunks_for_file(
 
     with chroma_client.write_session(CHROMA_COLLECTION_CODEBASE):
         collection = _codebase_collection()
+        # With what a run that died between the two writes below left behind.
         old = collection.get(
-            where={"rel_path": {"$eq": rel_path}},
-            include=[],
+            where={"rel_path": {"$in": [rel_path, pending_path]}},
+            include=["documents", "embeddings", "metadatas"],
         )
-        old_ids = set(old.get("ids") or [])
-        staged_ids = [item[0] for item in prepared]
-        staged_id_set = set(staged_ids)
-        fresh_ids = list(staged_id_set - old_ids)
-        overlapping = [
-            (item_id, metadata)
-            for item_id, _, metadata in prepared
-            if item_id in old_ids
-        ]
+        live_ids = {
+            id_ for id_, meta in zip(old["ids"], old["metadatas"]) if meta["rel_path"] == rel_path
+        }
+        fresh = [item for item in prepared if item[0] not in live_ids]
+        fresh_ids = [item[0] for item in fresh]
+        stale_ids = list(set(old["ids"]) - {item[0] for item in prepared})
         try:
-            if prepared:
-                _upsert_prepared_chunks(prepared)
+            if fresh:
+                _upsert_prepared_chunks(fresh, dict(zip(old["documents"], old["embeddings"])))
                 collection.update(
-                    ids=staged_ids,
-                    metadatas=[
-                        {**metadata, "rel_path": rel_path}
-                        for _, _, metadata in prepared
-                    ],
+                    ids=fresh_ids,
+                    metadatas=[{**metadata, "rel_path": rel_path} for _, _, metadata in fresh],
                 )
-            stale_ids = list(old_ids - staged_id_set)
             if stale_ids:
                 collection.delete(ids=stale_ids)
         except Exception:
-            if fresh_ids:
+            if fresh:
                 collection.delete(ids=fresh_ids)
-            if overlapping:
-                collection.update(
-                    ids=[item[0] for item in overlapping],
-                    metadatas=[
-                        {**item[1], "rel_path": rel_path}
-                        for item in overlapping
-                    ],
-                )
             raise
 
 
@@ -150,23 +150,18 @@ def search_codebase(
     file_type: str | None = None,
 ) -> list[dict[str, Any]]:
     """Semantic search over indexed source code chunks."""
-    conditions: list[dict[str, Any]] = []
-    if file_type is not None:
-        conditions.append({"file_type": {"$eq": file_type}})
-
-    where: dict[str, Any] | None = None
-    if len(conditions) == 1:
-        where = conditions[0]
-    elif conditions:
-        where = {"$and": conditions}
-
+    where = {"file_type": {"$eq": file_type}} if file_type is not None else None
     with _lock:
         result = _codebase_collection().query(
             query_texts=[query],
             n_results=limit,
             where=where,
         )
-    return _flatten_results(result)
+    # A chunk that is not in place yet: its file still has the old ones, or the
+    # run that wrote it died and the next index run cleans up.
+    return [
+        hit for hit in _flatten_results(result) if not hit["rel_path"].endswith(_PENDING_SUFFIX)
+    ]
 
 
 def _flatten_results(result: dict[str, Any]) -> list[dict[str, Any]]:

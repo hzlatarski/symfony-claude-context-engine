@@ -49,9 +49,10 @@ from config import (
     now_iso,
 )
 from utils import (
-    file_hash,
     list_wiki_articles,
     load_state,
+    resolve_article_path,
+    rewrite_text,
     update_state,
 )
 
@@ -112,9 +113,16 @@ def _append_audit(check: str, file: str, change: str) -> None:
 # -----------------------------------------------------------------------------
 
 
-def _article_path_for_slug(slug: str) -> Path:
-    """Resolve a slug like ``concepts/foo`` to its on-disk path."""
-    return KNOWLEDGE_DIR / f"{slug}.md"
+def _article_path_for_slug(slug: str) -> Path | None:
+    """The file of a slug like ``concepts/foo``; None when there is none.
+
+    The slug comes out of article text, so ``concepts/../../notes`` must not
+    lead the fixer to a file outside the knowledge base.
+    """
+    try:
+        return resolve_article_path(slug, KNOWLEDGE_DIR, must_exist=True)
+    except (ValueError, FileNotFoundError):
+        return None
 
 
 def _known_article_slugs() -> list[str]:
@@ -155,7 +163,7 @@ def fix_missing_backlink(issue: dict) -> bool:
         return False
 
     target_path = _article_path_for_slug(target_slug)
-    if not target_path.exists():
+    if target_path is None:
         return False
 
     content = target_path.read_text(encoding="utf-8")
@@ -201,7 +209,7 @@ def fix_missing_backlink(issue: dict) -> bool:
 
     if updated == content:
         return False
-    target_path.write_text(updated, encoding="utf-8")
+    rewrite_text(target_path, updated)
     _append_audit(
         "missing_backlink",
         target_slug,
@@ -266,7 +274,7 @@ def fix_broken_link(issue: dict) -> bool:
 
     if updated == content:
         return False
-    source_path.write_text(updated, encoding="utf-8")
+    rewrite_text(source_path, updated)
     _append_audit("broken_link", source_file, change)
     return True
 
@@ -389,7 +397,7 @@ def fix_broken_source_anchor(issue: dict) -> bool:
 
     if updated == content:
         return False
-    source_path.write_text(updated, encoding="utf-8")
+    rewrite_text(source_path, updated)
     _append_audit("broken_source_anchor", source_file, change)
     return True
 
@@ -431,7 +439,7 @@ def fix_missing_memory_type(issue: dict) -> bool:
         return False
 
     updated = content[:fm_end] + f"type: {inferred}\n" + content[fm_end:]
-    source_path.write_text(updated, encoding="utf-8")
+    rewrite_text(source_path, updated)
     _append_audit(
         "missing_memory_type",
         source_file,

@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import yaml
@@ -80,6 +81,11 @@ def existing_links(body: str) -> set[str]:
     return {m.group(1).strip() for m in _WIKILINK_RE.finditer(body)}
 
 
+def blank(match: re.Match) -> str:
+    """Spaces for a matched region. Newlines stay, so every offset stays valid."""
+    return "\n".join(" " * len(line) for line in match.group(0).split("\n"))
+
+
 def mask_non_prose(body: str) -> str:
     """Blank out regions where a title match must NOT count.
 
@@ -87,15 +93,11 @@ def mask_non_prose(body: str) -> str:
     frontmatter, fenced code blocks, inline code, existing wikilinks, and
     markdown links. Returns text safe for whole-word title matching.
     """
-    def _blank(match: re.Match) -> str:
-        # Preserve newlines so line structure (and thus length) is stable.
-        return re.sub(r"[^\n]", " ", match.group(0))
-
-    masked = _FRONTMATTER_RE.sub(_blank, body)
-    masked = _FENCED_CODE_RE.sub(_blank, masked)
-    masked = _WIKILINK_RE.sub(_blank, masked)
-    masked = _MD_LINK_RE.sub(_blank, masked)
-    masked = _INLINE_CODE_RE.sub(_blank, masked)
+    masked = _FRONTMATTER_RE.sub(blank, body)
+    masked = _FENCED_CODE_RE.sub(blank, masked)
+    masked = _WIKILINK_RE.sub(blank, masked)
+    masked = _MD_LINK_RE.sub(blank, masked)
+    masked = _INLINE_CODE_RE.sub(blank, masked)
     return masked
 
 
@@ -122,6 +124,8 @@ def find_missing_links(body: str, self_slug: str, index: dict) -> list[str]:
             continue
         if slug in first_pos:
             continue  # already located this target via a longer name
+        if name not in lowered:
+            continue  # rules out nearly every name, 40x cheaper than the regex
         pattern = re.compile(r"\b" + re.escape(name) + r"\b")
         m = pattern.search(lowered)
         if m:
@@ -244,6 +248,23 @@ def load_articles(knowledge_root: Path) -> list[dict]:
 
 def run(knowledge_root: Path, apply: bool = False, verbose: bool = False) -> int:
     """Scan articles, report (and optionally apply) missing wikilinks."""
+    if not apply:
+        return _scan(knowledge_root, None, verbose)
+    try:
+        from scripts.kb_writer import knowledge_writer_lock
+        from scripts.utils import rewrite_text
+    except ImportError:  # pragma: no cover - CLI entrypoint
+        from kb_writer import knowledge_writer_lock
+        from utils import rewrite_text
+    # From the read on: a compile that adds facts between the read and the write
+    # would lose them, and its source already counts as compiled.
+    with knowledge_writer_lock():
+        return _scan(knowledge_root, rewrite_text, verbose)
+
+
+def _scan(
+    knowledge_root: Path, write: Callable[[Path, str], None] | None, verbose: bool,
+) -> int:
     articles = load_articles(knowledge_root)
     index = build_title_index(articles)
 
@@ -263,12 +284,12 @@ def run(knowledge_root: Path, apply: bool = False, verbose: bool = False) -> int
         for slug in missing:
             print(f"    -> [[{slug}]]")
 
-        if apply:
+        if write is not None:
             new_text = add_related_links(art["body"], missing)
             if new_text != art["body"]:
-                art["path"].write_text(new_text, encoding="utf-8")
+                write(art["path"], new_text)
 
-    mode = "APPLIED" if apply else "DRY-RUN (use --apply to write)"
+    mode = "DRY-RUN (use --apply to write)" if write is None else "APPLIED"
     print(
         f"\n{mode}: {total_links} link(s) across {changed_articles} "
         f"article(s) of {len(articles)} scanned."

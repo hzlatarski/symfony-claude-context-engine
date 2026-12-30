@@ -9,17 +9,25 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from . import FileMemo, scan_files
+
 # Matches: #[Route('/path', name: 'foo', methods: ['GET','POST'])]
-# Named arguments are optional and can appear in any order. The ``rest``
-# group consumes both inner ``[...]`` arrays (e.g. ``methods: ['POST']``)
-# and any other non-``]`` content, so the closing ``]`` of the attribute
-# is not stolen by an inner array.
+# ``args`` is everything between the parentheses. Strings and one level of
+# ``[...]`` are consumed whole, so a ``]`` or ``)`` inside
+# ``methods: ['POST']`` or ``requirements: ['id' => '[a-z]+']`` does not end
+# the attribute.
+_STRING = r"'[^']*'|\"[^\"]*\""
 _ROUTE_ATTR_RE = re.compile(
-    r"#\[Route\s*\(\s*(['\"])(?P<path>[^'\"]*)\1"
-    r"(?P<rest>(?:\[[^\]]*\]|[^\]])*)"
-    r"\]",
-    re.DOTALL,
+    rf"#\[Route\s*\((?P<args>(?:{_STRING}|\[(?:{_STRING}|[^\]'\"])*\]|[^\[\]'\"])*)\]",
 )
+
+# The path is the first argument or ``path:``. It is one string, or one string
+# per locale: ``['en' => '/about', 'bg' => '/za-nas']``.
+_PATH_RE = re.compile(
+    rf"(?:^|,)\s*path\s*:\s*(?P<named>{_STRING}|\[(?:{_STRING}|[^\]'\"])*\])"
+    rf"|^\s*(?P<first>{_STRING}|\[(?:{_STRING}|[^\]'\"])*\])",
+)
+_LOCALE_PATH_RE = re.compile(rf"({_STRING})\s*=>\s*({_STRING})")
 
 # Grab name: 'foo' from the rest of the attribute args
 _NAME_RE = re.compile(r"name\s*:\s*['\"]([^'\"]+)['\"]")
@@ -37,6 +45,9 @@ _NAMESPACE_RE = re.compile(r"^\s*namespace\s+(App\\[\w\\]+)\s*;", re.MULTILINE)
 
 # Matches: public function foo(
 _FUNCTION_RE = re.compile(r"public\s+function\s+(\w+)\s*\(")
+_INVOKE_RE = re.compile(r"public\s+function\s+(__invoke)\s*\(")
+_NEXT_METHOD_RE = re.compile(r"\bfunction\s+\w+\s*\(")
+_CONSTRUCTOR_RE = re.compile(r"function\s+__construct\s*\(")
 
 # Matches: $this->render('path/to/template.html.twig'
 _RENDER_RE = re.compile(r"\$this->render\s*\(\s*['\"]([^'\"]+\.html\.twig)['\"]")
@@ -47,27 +58,60 @@ _CTOR_PARAM_RE = re.compile(
 )
 
 
+def _extract_paths(args: str) -> dict[str | None, str]:
+    """The paths of a route attribute by locale; one under None when it has no locales."""
+    match = _PATH_RE.search(args)
+    if match is None:
+        return {None: ""}
+    value = match.group("named") or match.group("first")
+    if value.startswith("["):
+        paths = {locale[1:-1]: path[1:-1] for locale, path in _LOCALE_PATH_RE.findall(value)}
+        return paths or {None: ""}
+    return {None: value[1:-1]}
+
+
+def _join_paths(
+    prefixes: dict[str | None, str], paths: dict[str | None, str],
+) -> list[str]:
+    """Class prefix + action path. With locales on both, only equal ones meet."""
+    return [
+        (prefix.rstrip("/") + "/" + path.lstrip("/")).rstrip("/") or "/"
+        for prefix_locale, prefix in prefixes.items()
+        for locale, path in paths.items()
+        if prefix_locale is None or locale is None or prefix_locale == locale
+    ]
+
+
 def _extract_methods(attr_rest: str) -> list[str]:
-    """Parse the methods argument from a route attribute body."""
+    """The methods argument of a route attribute. Empty means any method."""
     list_match = _METHODS_LIST_RE.search(attr_rest)
     if list_match:
         return [m.group(1) for m in _METHOD_ITEM_RE.finditer(list_match.group(1))]
     single_match = _METHODS_SINGLE_RE.search(attr_rest)
     if single_match:
         return [single_match.group(1)]
-    return ["GET"]  # Symfony default
+    return []
+
+
+def _constructor_params(content: str) -> str:
+    """The parameter list of ``__construct``, attributes with ``(...)`` included."""
+    match = _CONSTRUCTOR_RE.search(content)
+    if match is None:
+        return ""
+    depth = 1
+    for position in range(match.end(), len(content)):
+        if content[position] == "(":
+            depth += 1
+        elif content[position] == ")":
+            depth -= 1
+            if not depth:
+                return content[match.end():position]
+    return ""
 
 
 def _extract_services_from_constructor(content: str) -> list[str]:
     """Pull injected service short names from the __construct block."""
-    ctor_match = re.search(
-        r"public\s+function\s+__construct\s*\(([^)]*)\)",
-        content,
-        re.DOTALL,
-    )
-    if not ctor_match:
-        return []
-    params = ctor_match.group(1)
+    params = _constructor_params(content)
     services: list[str] = []
     for type_match in _CTOR_PARAM_RE.finditer(params):
         typ = type_match.group(1).lstrip("\\")
@@ -78,83 +122,94 @@ def _extract_services_from_constructor(content: str) -> list[str]:
     return services
 
 
-def parse(project_root: Path) -> dict:
-    """Scan src/Controller/**/*.php and build the route table."""
-    controller_dir = project_root / "src" / "Controller"
-    routes: dict[str, dict] = {}
+def _parse_controller(source: bytes, rel_path: str) -> list[dict]:
+    """The routes one controller file declares."""
+    content = source.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    ns_match = _NAMESPACE_RE.search(content)
+    class_match = _CLASS_RE.search(content)
+    if not ns_match or not class_match:
+        return []
+    fqcn = f"{ns_match.group(1)}\\{class_match.group(1)}"
+    services = _extract_services_from_constructor(content)
 
-    for php_file in controller_dir.rglob("*.php"):
-        rel_path = php_file.relative_to(project_root).as_posix()
-        try:
-            content = php_file.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
+    # A #[Route] above the class gives every action a path and name prefix.
+    class_route = _ROUTE_ATTR_RE.search(content, 0, class_match.start())
+    class_args = class_route.group("args") if class_route else ""
+    class_name = _NAME_RE.search(class_args)
 
-        ns_match = _NAMESPACE_RE.search(content)
-        class_match = _CLASS_RE.search(content)
-        if not ns_match or not class_match:
-            continue
-        namespace = ns_match.group(1)
-        class_name = class_match.group(1)
-        fqcn = f"{namespace}\\{class_name}"
+    routes: list[dict] = []
 
-        services = _extract_services_from_constructor(content)
-
-        # Find class-level route prefix (if any) — it appears before `class ...`
-        class_start = class_match.start()
-        pre_class = content[:class_start]
-        class_prefix = ""
-        class_route = _ROUTE_ATTR_RE.search(pre_class)
-        if class_route:
-            class_prefix = class_route.group("path")
-
-        # Find all method-level route attributes
-        # For each, find the method name that follows it
-        for m in _ROUTE_ATTR_RE.finditer(content, pos=class_start):
-            method_path = m.group("path")
-            rest = m.group("rest")
-
-            # Skip the class-level route (already captured above)
-            if class_route and m.start() == class_route.start():
-                continue
-
-            # Find the next `public function X(` after this attribute
-            after_attr = content[m.end():]
-            fn_match = _FUNCTION_RE.search(after_attr)
-            if not fn_match:
-                continue
-            action = fn_match.group(1)
-
-            # Find the $this->render call inside the method body (rough — first match after fn)
-            fn_body_start = m.end() + fn_match.end()
-            fn_body = after_attr[fn_match.end():fn_match.end() + 4000]  # scan next 4KB
-            render_match = _RENDER_RE.search(fn_body)
-            template = render_match.group(1) if render_match else None
-
-            # Compose full path: class prefix + method path (avoid double slashes)
-            full_path = (class_prefix.rstrip("/") + "/" + method_path.lstrip("/")).rstrip("/")
-            if not full_path:
-                full_path = "/"
-
-            name_match = _NAME_RE.search(rest)
-            route_name = name_match.group(1) if name_match else None
-            methods = _extract_methods(rest)
-
-            routes[full_path] = {
-                "name": route_name,
+    def add(
+        action: re.Match[str], paths: list[str], name: str | None, methods: list[str],
+    ) -> None:
+        next_method = _NEXT_METHOD_RE.search(content, action.end())
+        render = _RENDER_RE.search(
+            content, action.end(), next_method.start() if next_method else len(content),
+        )
+        for path in paths:
+            routes.append({
+                "path": path,
+                "name": name,
                 "methods": methods,
                 "controller": fqcn,
-                "action": action,
+                "action": action.group(1),
                 "file": rel_path,
-                "template": template,
+                "template": render.group(1) if render else None,
                 "services": services,
-            }
+            })
 
-    # Aggregate prefix stats
+    for attribute in _ROUTE_ATTR_RE.finditer(content, class_match.start()):
+        action = _FUNCTION_RE.search(content, attribute.end())
+        if action is None:
+            continue
+        args = attribute.group("args")
+        name = _NAME_RE.search(args)
+        add(
+            action,
+            _join_paths(_extract_paths(class_args), _extract_paths(args)),
+            (class_name.group(1) if class_name else "") + name.group(1) if name else None,
+            _extract_methods(args) or _extract_methods(class_args),
+        )
+
+    invoke = _INVOKE_RE.search(content, class_match.start())
+    if not routes and invoke is not None:
+        # Without a route on any method, the ones above the class are the
+        # routes of ``__invoke`` and not a prefix.
+        for attribute in _ROUTE_ATTR_RE.finditer(content, 0, class_match.start()):
+            args = attribute.group("args")
+            name = _NAME_RE.search(args)
+            add(
+                invoke,
+                _join_paths({None: ""}, _extract_paths(args)),
+                name.group(1) if name else None,
+                _extract_methods(args),
+            )
+    return routes
+
+
+_memo: FileMemo[list[dict]] = FileMemo()
+
+
+def parse(project_root: Path) -> dict:
+    """Scan src/Controller/**/*.php and build the route table.
+
+    ``routes`` is a list: one path can have several actions, one per HTTP
+    method.
+    """
+    controller_dir = project_root / "src" / "Controller"
+    routes = [
+        route
+        for _rel, file_routes in _memo.read(
+            controller_dir,
+            scan_files(controller_dir, ".php"),
+            lambda source, rel: _parse_controller(source, f"src/Controller/{rel}"),
+        )
+        for route in file_routes
+    ]
+
     by_prefix: dict[str, int] = {}
-    for path in routes:
-        segments = path.split("/")
-        prefix = "/" + segments[1] if len(segments) > 1 and segments[1] else "/"
+    for route in routes:
+        prefix = "/" + route["path"].split("/")[1]
         by_prefix[prefix] = by_prefix.get(prefix, 0) + 1
 
     return {
@@ -164,24 +219,3 @@ def parse(project_root: Path) -> dict:
             "by_prefix": by_prefix,
         },
     }
-
-
-def summary(project_root: Path) -> str:
-    """Fast summary — scans controllers, counts #[Route attributes via regex."""
-    controller_dir = project_root / "src" / "Controller"
-    if not controller_dir.is_dir():
-        return "no controllers"
-
-    route_count = 0
-    file_count = 0
-    for php_file in controller_dir.rglob("*.php"):
-        file_count += 1
-        try:
-            content = php_file.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        route_count += len(_ROUTE_ATTR_RE.findall(content))
-
-    # Subtract class-level route attributes (rough — assume 1 per controller file)
-    method_routes = max(0, route_count - file_count)
-    return f"{method_routes} routes across {file_count} controllers"

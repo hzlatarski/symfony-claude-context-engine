@@ -114,7 +114,12 @@ def main():
         ingests = get_ingest_costs(state, 0)
         print(format_section("Lifetime", flushes, compiles, ingests))
         grand = sum(e.get("cost_usd", 0) for e in flushes) + sum(c for _, c in compiles) + sum(c for _, c in ingests)
-        print(f"\nTotal lifetime cost: ${grand:.2f}")
+        # state.json's running total is query.py's: a query leaves no record of
+        # its own to list above, but it did cost something.
+        queries = state.get("total_cost", 0.0)
+        if queries:
+            print(f"  Queries (query.py):       ${queries:>7.2f}")
+        print(f"\nTotal lifetime cost: ${grand + queries:.2f}")
     elif args.month:
         flushes = get_flush_costs(flush_state, month_start)
         compiles = get_compile_costs(state, month_start)
@@ -139,9 +144,9 @@ def main():
         m_ingests = get_ingest_costs(state, month_start)
         print(format_section(f"This month ({now.strftime('%B %Y')})", m_flushes, m_compiles, m_ingests))
 
-        lifetime_total = state.get("total_cost", 0.0)
-        if lifetime_total > 0:
-            print(f"\nLifetime total (from state.json): ${lifetime_total:.2f}")
+        queries = state.get("total_cost", 0.0)
+        if queries > 0:
+            print(f"\nQueries (query.py), lifetime: ${queries:.2f}")
 
 
 if __name__ == "__main__":

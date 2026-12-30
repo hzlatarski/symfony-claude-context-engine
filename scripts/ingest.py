@@ -17,18 +17,22 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import json
-import os
 import re
-import subprocess
 import sys
+import time
 from pathlib import Path
 
-import time
-
 import ingest_state
-from config import AGENTS_FILE, CLAUDE_BIN, CONCEPTS_DIR, CONNECTIONS_DIR, KNOWLEDGE_DIR, MODEL_INGEST, NO_WINDOW_CREATIONFLAGS, COMPILER_AGENT_CWD_NOTE, agent_path, compiler_agent_cwd, compiler_agent_permission_args, now_iso
+from config import AGENTS_FILE, CONCEPTS_DIR, CONNECTIONS_DIR, KNOWLEDGE_DIR, MODEL_INGEST, COMPILER_AGENT_CWD_NOTE, agent_path, now_iso
+from kb_writer import (
+    UsageLimitReached,
+    article_catalog,
+    article_schema,
+    articles_snapshot,
+    knowledge_writer_lock,
+    run_agent,
+)
 from source_handlers import get_handler
 from utils import (
     SourceGroup,
@@ -36,12 +40,15 @@ from utils import (
     list_wiki_articles,
     load_sources_config,
     migrate_state_mutator,
-    read_wiki_index,
     resolve_source_files,
     update_state,
 )
-from compile_truth import (compile_truth as regenerate_truth, COMPILED_TRUTH_FILE,
-                           extract_truth_section, extract_zones, extract_fallback_truth)
+from compile_truth import (
+    compile_truth as regenerate_truth,
+    extract_fallback_truth,
+    extract_truth_section,
+    extract_zones,
+)
 import dedup
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -100,10 +107,15 @@ def collect_files_to_ingest(
     force_all: bool = False,
     only_source: str | None = None,
     verbose: bool = False,
-) -> list[tuple[SourceGroup, Path]]:
-    """Resolve all source files, filter to new/changed ones."""
+) -> tuple[list[tuple[SourceGroup, Path]], list[str]]:
+    """Resolve all source files, filter to new/changed ones.
+
+    Returns them with the keys of the files that were set aside after repeated
+    failure: those are in no way "up to date".
+    """
     ingested_sources = state.get("ingested_sources", {})
     to_ingest: list[tuple[SourceGroup, Path]] = []
+    exhausted: list[str] = []
 
     for group in groups:
         if only_source and group.id != only_source:
@@ -126,65 +138,41 @@ def collect_files_to_ingest(
                 if should_skip_after_failures(state, key, current_hash):
                     print(f"    SKIP ({MAX_INGEST_ATTEMPTS} failed attempts, "
                           f"unchanged since): {fpath.name} — use --all to retry")
+                    exhausted.append(key)
                     continue
 
             to_ingest.append((group, fpath))
             if verbose:
                 print(f"    QUEUE: {fpath.name}")
 
-    return to_ingest
+    return to_ingest, exhausted
 
 
-def _articles_snapshot() -> dict[str, str]:
-    """sha256 of every article's content, keyed by path.
+def _articles_snapshot() -> dict[str, str | None]:
+    return articles_snapshot((CONCEPTS_DIR, CONNECTIONS_DIR))
 
-    Content hashes rather than mtimes: an mtime comparison accepts a bare
-    ``touch`` or an identical rewrite as proof that knowledge was produced, and
-    conversely misses a real same-tick rewrite on a coarse-resolution
-    filesystem. Both directions matter here because this snapshot decides
-    whether a source file's hash gets recorded — and recording it is what makes
-    the file permanently invisible to future runs.
+
+def _articles_written_for(before: dict[str, str | None], rel_source: str) -> bool:
+    """True if an article changed *and* an Observed claim in it credits ``rel_source``.
+
+    Stricter than ``kb_writer.articles_written_for``, which accepts the anchor
+    anywhere: RecordIt finds and removes a call through the claims that cite it,
+    so a citation in the metadata, the Timeline or a Synthesized claim cannot
+    complete an ingestion. For the same reason an entry in log.md is no proof.
+    An article that was unreadable before the run proves nothing.
     """
-    snapshot: dict[str, str] = {}
-    for directory in (CONCEPTS_DIR, CONNECTIONS_DIR):
-        if not directory.exists():
-            continue
-        for path in directory.glob("*.md"):
-            try:
-                snapshot[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
-            except OSError:
-                pass
-    return snapshot
-
-
-def _articles_written_for(before: dict[str, str], rel_source: str) -> bool:
-    """True if an article changed *and* credits ``rel_source``.
-
-    "Some article changed" is not enough. The snapshot spans the whole
-    knowledge base, so a concurrent ``compile.py``, a second ingest, or the
-    user editing an article in an editor would all satisfy it — and this run
-    would then record its hash despite having produced nothing, recreating the
-    silent permanent data loss this check exists to prevent.
-
-    So we additionally require a changed article to carry this source's
-    ``[src:...]`` anchor in its Observed claims (or legacy extracted body).
-    Metadata, Timeline and Synthesized-only citations cannot complete ingestion.
-    """
-    after = _articles_snapshot()
-    changed = [p for p, digest in after.items() if before.get(p) != digest]
-    if not changed:
-        return False
-
     anchor = f"[src:{rel_source}]"
-    for path in changed:
+    for path, digest in _articles_snapshot().items():
+        if digest is None or before.get(path, "") in (None, digest):
+            continue
         try:
             content = Path(path).read_text(encoding="utf-8", errors="ignore")
-            observed = (extract_zones(content).observed if extract_truth_section(content) is not None
-                        else extract_fallback_truth(content))
-            if anchor in observed:
-                return True
         except OSError:
             continue
+        observed = (extract_zones(content).observed if extract_truth_section(content) is not None
+                    else extract_fallback_truth(content))
+        if anchor in observed:
+            return True
     return False
 
 
@@ -255,50 +243,49 @@ async def ingest_source_file(
     group: SourceGroup,
     file_path: Path,
     state: dict,
-    *, local_call=False,
+    *, local_call: bool = False,
 ) -> tuple[float, bool]:
     """Ingest a single source file into the knowledge base.
 
     Returns ``(api_cost, succeeded)``. ``succeeded`` is False whenever no
     article was produced, so the caller can report the failure instead of
-    printing "Done." over the top of an error.
+    printing "Done." over the top of an error. Raises ``UsageLimitReached``
+    when no ingest can succeed right now.
     """
     before_snapshot = _articles_snapshot()
+
+    # Taken before the file is read: a source edited during the run must be
+    # picked up again by the next one.
+    digest = file_hash(file_path)
+    rel_source = f"sources/{group.id}/{file_path.name}"
+
     call = recordit_call(group, file_path)
     if local_call and not call:
         raise ValueError("Expected a RecordIt call export")
     if call and (call[4] or local_call):
         write_call_record(file_path, call)
-        if not _articles_written_for(before_snapshot, f"sources/calls/{file_path.name}"):
+        if not _articles_written_for(before_snapshot, rel_source):
             return 0.0, False
-        return save_success(group, file_path, state)
+        return save_success(group, file_path, state, digest)
 
     handler = get_handler(group.type)
     doc = handler(file_path)
 
-    schema = AGENTS_FILE.read_text(encoding="utf-8")
-    # Compact: the full index is ~530 bytes/article and blew the context window
-    # at 651 articles. The dedup pre-flight below carries the detail that
-    # matters. See utils.read_wiki_index.
-    wiki_index = read_wiki_index(compact=True)
-
-    compiled_truth = ""
-    if COMPILED_TRUTH_FILE.exists():
-        compiled_truth = COMPILED_TRUTH_FILE.read_text(encoding="utf-8")
+    schema = article_schema(AGENTS_FILE.read_text(encoding="utf-8"))
+    catalog = article_catalog(KNOWLEDGE_DIR)
 
     # Duplicate prevention — name the existing articles this source is closest
     # to, so "prefer UPDATE over CREATE" has concrete targets instead of being
-    # an instruction to search a 678-line index. See dedup.py.
+    # an instruction to search 678 names. See dedup.py.
     preflight = ""
     try:
         preflight = dedup.format_preflight_block(
-            dedup.similar_to_text(doc.content, limit=5)
+            dedup.similar_to_text(doc.content, limit=8)
         )
     except Exception as exc:  # never let dedup block an ingest
         print(f"  Duplicate pre-flight failed (continuing): {exc}", file=sys.stderr)
 
     timestamp = now_iso()
-    rel_source = f"sources/{group.id}/{file_path.name}"
 
     # Paths as the agent must use them: relative to its cwd (the knowledge dir).
     concepts_rel = agent_path(CONCEPTS_DIR, KNOWLEDGE_DIR, is_dir=True)
@@ -315,13 +302,9 @@ extract knowledge into structured wiki articles.
 
 {schema}
 
-## Current Wiki Index
+## Existing Articles
 
-{wiki_index}
-
-## Current Knowledge (compiled truth)
-
-{compiled_truth if compiled_truth else "(No compiled truth yet — run compile_truth.py first)"}
+{catalog}
 
 {preflight}
 
@@ -413,11 +396,12 @@ architectural patterns.
    - Articles created: [[concepts/x]], [[concepts/y]]
    - Articles updated: [[concepts/z]] (if any)
    ```
-7. **Use tools to check existing articles** — The wiki index above lists every article
-   with its path and one-line summary. Before creating a new article, check the index
-   for duplicates or near-duplicates. To update an existing article, use the Read tool
-   to fetch it first, then Edit to modify it. Use Grep to search for related concepts
-   when adding [[wikilinks]]. Prefer UPDATING an existing article over creating a
+7. **Use tools to check existing articles** — "Existing Articles" above names every
+   article. Before creating a new article, check that list for duplicates or
+   near-duplicates. To update an existing article, use the Read tool to fetch it
+   first, then Edit to modify it. Use Grep to search for related concepts when
+   adding [[wikilinks]]. `{index_rel}` is long: Grep it for the row you need instead
+   of reading it whole. Prefer UPDATING an existing article over creating a
    near-duplicate.
 
 ### Quality standards:
@@ -442,51 +426,15 @@ architectural patterns.
 - Append log at: {log_rel}
 """
 
-    # Strip ANTHROPIC_API_KEY so claude uses subscription auth, not API credits
-    env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
-
-    cmd = [
-        CLAUDE_BIN, "-p",
-        "--model", MODEL_INGEST,
-        "--no-session-persistence",
-        "--output-format", "text",
-        "--max-turns", "30",
-        # Least privilege: read and write only under knowledge/ (the cwd).
-        *compiler_agent_permission_args(),
-    ]
-
-    def _run(request_prompt: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            cmd,
-            input=request_prompt,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=600,
-            cwd=compiler_agent_cwd(KNOWLEDGE_DIR),
-            env=env,
-            creationflags=NO_WINDOW_CREATIONFLAGS,
-        )
-
     request_prompt = prompt
     for attempt in range(2):
-        try:
-            result = await asyncio.to_thread(_run, request_prompt)
-        except subprocess.TimeoutExpired:
-            print("  Error: claude CLI timed out after 600s")
-            return 0.0, False
-        except Exception as e:
-            print(f"  Error: {e}")
-            return 0.0, False
-
         # Auth, command and transport errors are not citation-repair requests.
-        if result.returncode != 0:
-            detail = (result.stderr.strip() or result.stdout.strip())[:300]
-            print(f"  Error: claude CLI exited {result.returncode} — {detail}", file=sys.stderr)
+        if not run_agent(request_prompt, MODEL_INGEST, KNOWLEDGE_DIR):
             return 0.0, False
 
-        # Keep the original snapshot across both attempts. Exit 0, metadata-only
-        # edits and unrelated changes still cannot mark an uncredited file done.
+        # Exit 0 isn't proof of work, and recording the hash makes the file
+        # invisible to future runs. Keep the original snapshot across both
+        # attempts, so metadata-only and unrelated edits still prove nothing.
         if _articles_written_for(before_snapshot, rel_source):
             break
         if attempt:
@@ -499,8 +447,8 @@ architectural patterns.
             return 0.0, False
 
         changed = [agent_path(Path(p), KNOWLEDGE_DIR)
-                   for p, digest in _articles_snapshot().items()
-                   if before_snapshot.get(p) != digest]
+                   for p, article_hash in _articles_snapshot().items()
+                   if before_snapshot.get(p) != article_hash]
         print(f"  Retrying once to repair missing inline citation for {rel_source}")
         request_prompt = prompt + f"""
 
@@ -516,13 +464,16 @@ not sufficient. Do not invent facts or add citations to unsupported claims. Use
 the same restricted tools and article paths to complete the original task.
 """
 
-    return save_success(group, file_path, state)
+    return save_success(group, file_path, state, digest)
 
 
-def save_success(group, file_path, state):
+def save_success(
+    group: SourceGroup, file_path: Path, state: dict, digest: str,
+) -> tuple[float, bool]:
+    """Record the hash the file had before it was read, for the CLI and the caller."""
     key = source_state_key(group, file_path)
     entry = {
-        "hash": file_hash(file_path),
+        "hash": digest,
         "ingested_at": now_iso(),
         "cost_usd": 0.0,
         "source_id": group.id,
@@ -550,16 +501,19 @@ def ingest_one_safely(group, file_path: Path, state: dict, **options) -> tuple[f
     exactly like an empty extraction, so the loop continues and the failure
     is recorded and retried next run.
 
-    Returns ``(cost, succeeded)``.
+    Returns ``(cost, succeeded)``. A used-up usage limit is not this file's
+    failure and passes through, so that the caller can stop the batch.
     """
     try:
         return asyncio.run(ingest_source_file(group, file_path, state, **options))
+    except UsageLimitReached:
+        raise
     except Exception as exc:
         print(f"  ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 0.0, False
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Ingest source files into knowledge base")
     parser.add_argument("--all", action="store_true", help="Force re-ingest all sources")
     parser.add_argument("--source", type=str, help="Only ingest a specific source group by id")
@@ -571,7 +525,17 @@ def main():
     args = parser.parse_args()
     if args.local_call and (args.source != "calls" or not args.file):
         parser.error("--local-call requires --source calls and --file")
+    if args.file and not args.source:
+        parser.error("--file requires --source")
 
+    if args.dry_run:
+        _run(args)
+        return
+    with knowledge_writer_lock():
+        _run(args)
+
+
+def _run(args: argparse.Namespace) -> None:
     state = update_state(migrate_state_mutator)
 
     groups = load_sources_config()
@@ -587,18 +551,22 @@ def main():
             print(f"Available: {', '.join(valid_ids)}")
             sys.exit(1)
 
-    to_ingest = collect_files_to_ingest(
+    to_ingest, exhausted = collect_files_to_ingest(
         groups, state,
         force_all=args.all,
         only_source=args.source,
         verbose=args.verbose,
     )
-
     if args.file:
-        if not args.source:
-            parser.error("--file requires --source")
         to_ingest = [(g, p) for g, p in to_ingest if p.name in args.file]
+        exhausted = [key for key in exhausted if key.partition("/")[2] in args.file]
+
     if not to_ingest:
+        if exhausted:
+            print(f"Nothing to ingest, but {len(exhausted)} file(s) were set aside after "
+                  f"{MAX_INGEST_ATTEMPTS} failed attempts and are NOT in the knowledge base.",
+                  file=sys.stderr)
+            sys.exit(1)
         print("Nothing to ingest — all source files are up to date.")
         return
 
@@ -623,6 +591,7 @@ def main():
 
     total_cost = 0.0
     stopped = False
+    limit_reached = False
     failed: list[str] = []
     for i, (group, fpath) in enumerate(to_ingest, 1):
         if ingest_state.should_stop():
@@ -640,8 +609,16 @@ def main():
             total_cost=total_cost,
             started_at=started,
         )
-        options = {"local_call": True} if args.local_call else {}
-        cost, ok = ingest_one_safely(group, fpath, state, **options)
+        try:
+            options = {"local_call": True} if args.local_call else {}
+            cost, ok = ingest_one_safely(group, fpath, state, **options)
+        except UsageLimitReached:
+            # Every further file would fail the same way, and three failed
+            # attempts would set each of them aside for good.
+            print(f"\nUsage limit reached — halting after {i - 1}/{total} files. "
+                  "Run ingest again when the limit resets.", file=sys.stderr)
+            stopped = limit_reached = True
+            break
         total_cost += cost
         key = source_state_key(group, fpath)
         if ok:
@@ -703,6 +680,7 @@ def main():
             print(f"  - {name}")
         print("Their hashes were not recorded, so the next run retries them "
               f"(up to {MAX_INGEST_ATTEMPTS} attempts, then --all to force).")
+    if failed or limit_reached or exhausted:
         sys.exit(1)
     print(f"Knowledge base: {len(articles)} articles")
 

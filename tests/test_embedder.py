@@ -136,3 +136,32 @@ def test_search_path_never_downloads(tmp_path, monkeypatch):
     with pytest.raises(embedder.EmbedderUnavailable, match="scripts/embedder.py --download"):
         embedder.get_model()
     assert calls == []
+
+
+def test_minilm_is_loaded_once_and_fits_collections_made_without_it(tmp_path, monkeypatch):
+    """Chroma's own default builds a new model for every call. Existing stores
+    were written with it, so ours must open them and give the same vectors."""
+    import chromadb
+    from chromadb.api.shared_system_client import SharedSystemClient
+    from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
+
+    monkeypatch.setattr(SharedSystemClient, "_identifier_to_system", {})
+    monkeypatch.setattr(embedder, "_minilm", None)
+    loads = []
+    original = embedder.ONNXMiniLM_L6_V2
+
+    def counting(*args, **kwargs):
+        loads.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(embedder, "ONNXMiniLM_L6_V2", counting)
+
+    client = chromadb.PersistentClient(path=str(tmp_path / "store"))
+    client.create_collection("old").add(ids=["a", "b"], documents=["stimulus naming", "billing rules"])
+
+    shared = embedder.SharedMiniLM()
+    collection = client.get_collection("old", embedding_function=shared)
+    for query, expected in (("stimulus", "a"), ("billing", "b")):
+        assert collection.query(query_texts=[query], n_results=1)["ids"] == [[expected]]
+    assert len(loads) == 1
+    assert np.allclose(shared(["billing rules"]), DefaultEmbeddingFunction()(["billing rules"]), atol=1e-6)

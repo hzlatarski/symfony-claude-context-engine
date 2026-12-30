@@ -9,13 +9,15 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from . import FileMemo, scan_files
+
 # Matches: namespace App\Controller\Api;
 _NAMESPACE_RE = re.compile(r"^\s*namespace\s+(App\\[\w\\]+)\s*;", re.MULTILINE)
 
 # Matches: class FooController extends AbstractController {
-# Also matches: final class FooController, abstract class FooController, readonly class ...
+# Also matches: final class FooController, interface Foo, trait Foo, enum Foo: string ...
 _CLASS_RE = re.compile(
-    r"^\s*(?:final\s+|abstract\s+|readonly\s+)*class\s+(\w+)",
+    r"^\s*(?:final\s+|abstract\s+|readonly\s+)*(?:class|interface|trait|enum)\s+(\w+)",
     re.MULTILINE,
 )
 
@@ -74,37 +76,42 @@ def _fqcn_to_rel_path(fqcn: str) -> str:
     return "src/" + "/".join(parts) + ".php"
 
 
+def _parse_header(source: bytes, _rel: str) -> tuple[str, str, list[str]]:
+    """(namespace, class name, App imports) of one file."""
+    content = source.decode("utf-8", errors="replace")
+    ns_match = _NAMESPACE_RE.search(content)
+    class_match = _CLASS_RE.search(content)
+    return (
+        ns_match.group(1) if ns_match else "",
+        class_match.group(1) if class_match else "",
+        _USE_RE.findall(content),
+    )
+
+
+_memo: FileMemo[tuple[str, str, list[str]]] = FileMemo()
+
+
 def parse(project_root: Path) -> dict:
     """Build the PHP dependency graph for src/**/*.php."""
     src_dir = project_root / "src"
     nodes: dict[str, dict] = {}
-    raw_imports: dict[str, list[str]] = {}  # path → list of FQCNs
-
-    for php_file in src_dir.rglob("*.php"):
-        rel_path = php_file.relative_to(project_root).as_posix()
-        try:
-            content = php_file.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-
-        ns_match = _NAMESPACE_RE.search(content)
-        class_match = _CLASS_RE.search(content)
-        uses = _USE_RE.findall(content)
-
+    for rel, (namespace, class_name, uses) in _memo.read(
+        src_dir, scan_files(src_dir, ".php"), _parse_header,
+    ):
+        rel_path = f"src/{rel}"
         nodes[rel_path] = {
-            "namespace": ns_match.group(1) if ns_match else "",
-            "class": class_match.group(1) if class_match else "",
+            "namespace": namespace,
+            "class": class_name,
             "type": _classify_by_path(rel_path),
             "imports": uses,
             "in_degree": 0,
             "out_degree": 0,
         }
-        raw_imports[rel_path] = uses
 
     # Build edges — translate FQCNs to rel paths, keep only internal hits
     edges: list[dict] = []
-    for src_path, uses in raw_imports.items():
-        for fqcn in uses:
+    for src_path, node in nodes.items():
+        for fqcn in node["imports"]:
             target_path = _fqcn_to_rel_path(fqcn)
             if target_path in nodes:
                 edges.append({"from": src_path, "to": target_path, "names": [fqcn]})
@@ -135,9 +142,8 @@ def summary(project_root: Path) -> str:
 
     counts = {"controller": 0, "service": 0, "entity": 0, "repository": 0, "other": 0}
     total = 0
-    for php_file in src_dir.rglob("*.php"):
-        rel = php_file.relative_to(project_root).as_posix()
-        t = _classify_by_path(rel)
+    for rel in scan_files(src_dir, ".php"):
+        t = _classify_by_path(f"src/{rel}")
         counts[t if t in counts else "other"] += 1
         total += 1
 

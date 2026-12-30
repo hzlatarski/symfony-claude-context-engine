@@ -134,16 +134,10 @@ def test_loading_a_job_does_not_consume_an_attempt(tmp_path):
         context, "sess-claim", 4, tmp_path / "a.jsonl", context="payload"
     )
 
-    # Hand the job out many times over, expiring the spawn lease between rounds
-    # so it is genuinely re-offered rather than merely suppressed.
     for _ in range(10):
         jobs = pending_flush.load_pending_flushes(tmp_path)
         assert len(jobs) == 1, "job was retired without ever running"
         assert jobs[0][1].get("attempts", 0) == 0
-
-        payload = json.loads(marker.read_text(encoding="utf-8"))
-        payload["spawned_at"] = 0.0
-        marker.write_text(json.dumps(payload), encoding="utf-8")
 
     assert json.loads(marker.read_text(encoding="utf-8"))["attempts"] == 0
 
@@ -176,56 +170,14 @@ def test_worker_exception_records_an_attempt(tmp_path, monkeypatch):
         context, "sess-boom", 4, tmp_path / "a.jsonl", context="payload"
     )
 
-    def exploding_main():
-        raise OSError("sharing violation reading context")
+    def exploding_job(*_args):
+        raise ValueError("unexpected record")
 
-    monkeypatch.setattr(flush, "main", exploding_main)
-    monkeypatch.setattr(sys, "argv", ["flush.py", str(context), "sess-boom"])
+    monkeypatch.setattr(flush, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(flush, "flush_job", exploding_job)
 
-    # The traceback still propagates (so the process exits non-zero and the
-    # cause is visible), but the attempt must be counted on the way out.
-    with pytest.raises(OSError):
-        flush._main_with_attempt_accounting()
-
+    assert flush.drain() is False
     assert load_pending_flushes(tmp_path)[0][1]["attempts"] == 1
-
-
-def test_recently_spawned_job_is_not_handed_out_again(tmp_path):
-    """Two hooks firing back to back must not both launch the same worker."""
-    from pending_flush import load_pending_flushes, queue_pending_flush
-
-    context = tmp_path / "session-flush-lease.md"
-    queue_pending_flush(
-        context, "sess-lease", 4, tmp_path / "a.jsonl", context="payload"
-    )
-
-    assert len(load_pending_flushes(tmp_path)) == 1
-    assert load_pending_flushes(tmp_path) == [], "job was handed out twice"
-
-
-def test_stale_spawn_lease_is_reclaimed(tmp_path):
-    """A worker that never ran must come back — the lease suppresses
-    duplicates, it must never strand a job."""
-    import pending_flush
-
-    context = tmp_path / "session-flush-stale.md"
-    pending_flush.queue_pending_flush(
-        context, "sess-stale", 4, tmp_path / "a.jsonl", context="payload"
-    )
-
-    assert len(pending_flush.load_pending_flushes(tmp_path)) == 1
-    assert pending_flush.load_pending_flushes(tmp_path) == []
-
-    marker = pending_flush.pending_job_path(context)
-    payload = json.loads(marker.read_text(encoding="utf-8"))
-    payload["spawned_at"] = payload["spawned_at"] - (
-        pending_flush.SPAWN_LEASE_SECONDS + 60
-    )
-    marker.write_text(json.dumps(payload), encoding="utf-8")
-
-    reclaimed = pending_flush.load_pending_flushes(tmp_path)
-    assert len(reclaimed) == 1
-    assert reclaimed[0][1]["session_id"] == "sess-stale"
 
 
 def test_unreadable_marker_is_left_for_retry_not_destroyed(tmp_path):
@@ -238,17 +190,17 @@ def test_unreadable_marker_is_left_for_retry_not_destroyed(tmp_path):
         context, "sess-io", 9, tmp_path / "a.jsonl", context="payload"
     )
 
-    original = Path.read_text
+    original = Path.read_bytes
 
-    def flaky(self, *args, **kwargs):
+    def flaky(self):
         if self == marker:
             raise OSError("sharing violation")
-        return original(self, *args, **kwargs)
+        return original(self)
 
     import pytest as _pytest
 
     with _pytest.MonkeyPatch.context() as patch:
-        patch.setattr(Path, "read_text", flaky)
+        patch.setattr(Path, "read_bytes", flaky)
         assert pending_flush.load_pending_flushes(tmp_path) == []
 
     assert marker.exists(), "a transiently unreadable marker was destroyed"
@@ -339,13 +291,7 @@ def _drive_compile_writing(tmp_path, monkeypatch, writer):
     monkeypatch.setattr(compiler, "CONCEPTS_DIR", concepts)
     monkeypatch.setattr(compiler, "CONNECTIONS_DIR", connections)
     monkeypatch.setattr(compiler, "KNOWLEDGE_DIR", tmp_path)
-    monkeypatch.setattr(compiler, "COMPILED_TRUTH_FILE", tmp_path / "truth.md")
     monkeypatch.setattr(compiler, "update_state", lambda _mutator: None)
-    monkeypatch.setattr(
-        compiler,
-        "read_wiki_index",
-        lambda *, compact=False: "compact-index",
-    )
     monkeypatch.setattr(compiler.dedup, "similar_to_text", lambda *_a, **_k: [])
     monkeypatch.setattr(
         compiler.dedup, "format_preflight_block", lambda *_a, **_k: ""
@@ -357,7 +303,7 @@ def _drive_compile_writing(tmp_path, monkeypatch, writer):
             args=["claude"], returncode=0, stdout="done", stderr=""
         )
 
-    monkeypatch.setattr(compiler.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     state: dict = {"ingested_daily": {}}
     result = asyncio.run(compiler.compile_daily_log(log, state))
     return state, result
@@ -662,19 +608,3 @@ def test_unbounded_extraction_still_returns_every_fresh_turn(tmp_path):
 # ── 9. The update check must not depend on bare `uv` ──────────────────
 
 
-def test_update_check_uses_current_python(monkeypatch):
-    """F11 removed bare `uv` from the capture path but not from here."""
-    module = _load_hook("session-start")
-
-    captured: list[list[str]] = []
-
-    def fake_run(cmd, **_kwargs):
-        captured.append(cmd)
-        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="")
-
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
-
-    module.get_update_notice()
-
-    assert captured, "update check did not spawn a child process"
-    assert captured[0][0] == sys.executable

@@ -306,3 +306,14 @@ class TestChunkedMode:
                 chunk_words=50,
                 chunk_overlap=50,
             )
+
+
+def test_the_headline_per_type_is_recall_at_5_not_at_50():
+    import eval_longmemeval
+
+    stats = {"questions": 2, "recall@50": 1.0, "recall@5": 0.25}
+    text = eval_longmemeval.format_report({
+        "summary": {"questions": 4}, "mode": "hybrid", "depth": 50, "elapsed_seconds": 1,
+        "by_question_type": {"multi-session": stats, "temporal": stats},
+    })
+    assert text.count("recall@5=0.2500") == 2

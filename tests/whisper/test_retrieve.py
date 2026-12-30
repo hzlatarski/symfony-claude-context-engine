@@ -28,7 +28,7 @@ def _code_hit(path: str, preview: str, symbols: list[str] | None = None):
     return {
         "path": path,
         "preview": preview,
-        "symbols": symbols or [],
+        "symbols": ",".join(symbols or []),  # how the index stores them
     }
 
 
@@ -104,6 +104,7 @@ def test_retrieve_converts_code_hits_preserving_symbols(mock_searches):
     assert hits[0].category is None
     assert hits[0].path == "src/Service/Foo.php:1-42"
     assert hits[0].symbols == ["Foo", "bar"]
+    assert hits[0].title == "Foo"  # was "F": the joined string, indexed
 
 
 def test_retrieve_rrf_merges_duplicates_from_multiple_queries(mock_searches):

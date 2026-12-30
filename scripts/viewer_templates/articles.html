@@ -52,6 +52,13 @@
         <div class="card-excerpt">{{ a.excerpt }}</div>
       </div>
     {% endfor %}
+    {% if pages > 1 %}
+      <p class="page-subtitle">
+        {% if previous_url %}<a href="{{ previous_url }}">← previous</a>{% endif %}
+        page {{ page }} of {{ pages }}
+        {% if next_url %}<a href="{{ next_url }}">next →</a>{% endif %}
+      </p>
+    {% endif %}
   {% else %}
     <div class="empty">No articles match these filters.</div>
   {% endif %}

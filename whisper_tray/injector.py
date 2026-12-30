@@ -31,6 +31,15 @@ def _force_foreground(hwnd: int) -> None:
     user32.AttachThreadInput(our_thread, fg_thread, False)
 
 
+def _wait_for_foreground(hwnd: int) -> bool:
+    """True once ``hwnd`` is in front; False when it is not after half a second."""
+    for _ in range(6):
+        time.sleep(0.08)
+        if ctypes.windll.user32.GetForegroundWindow() == hwnd:
+            return True
+    return False
+
+
 def inject(text: str, settings: dict[str, Any], *, target_hwnd: int = 0) -> bool:
     pyperclip.copy(text)
     if not settings.get("auto_paste", True):
@@ -39,7 +48,10 @@ def inject(text: str, settings: dict[str, Any], *, target_hwnd: int = 0) -> bool
     try:
         if target_hwnd:
             _force_foreground(target_hwnd)
-            time.sleep(0.08)
+            if not _wait_for_foreground(target_hwnd):
+                # Closed, or Windows refused: the text stays on the clipboard
+                # rather than going into whatever window is in front.
+                return False
         pyautogui.hotkey("ctrl", "v")
         return True
     except Exception:

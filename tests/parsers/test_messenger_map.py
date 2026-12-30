@@ -43,12 +43,6 @@ def test_event_dispatcher_calls_are_not_tracked_as_messages():
     assert "SessionGradedEvent" not in shorts
 
 
-def test_summary_returns_short_string():
-    s = messenger_map.summary(PROJECT_ROOT)
-    assert isinstance(s, str)
-    assert len(s) < 300
-
-
 # --- Synthetic parsing (deterministic, exercises each detection branch) -----
 
 _CLASS_LEVEL_HANDLER = """<?php
@@ -115,7 +109,7 @@ class SomeController
 
 
 def test_class_level_invoke_handler():
-    handlers, _ = messenger_map._parse_content(_CLASS_LEVEL_HANDLER, "src/MessageHandler/FooHandler.php")
+    handlers, _, _ = messenger_map._parse_content(_CLASS_LEVEL_HANDLER, "src/MessageHandler/FooHandler.php")
     assert len(handlers) == 1
     h = handlers[0]
     assert h["message_fqcn"] == "App\\Message\\FooMessage"
@@ -124,7 +118,7 @@ def test_class_level_invoke_handler():
 
 
 def test_method_level_handler():
-    handlers, _ = messenger_map._parse_content(_METHOD_LEVEL_HANDLER, "src/MessageHandler/BarHandler.php")
+    handlers, _, _ = messenger_map._parse_content(_METHOD_LEVEL_HANDLER, "src/MessageHandler/BarHandler.php")
     assert len(handlers) == 1
     h = handlers[0]
     assert h["message_fqcn"] == "App\\Message\\BarMessage"
@@ -132,13 +126,13 @@ def test_method_level_handler():
 
 
 def test_handler_with_bus_arg_still_resolves_message():
-    handlers, _ = messenger_map._parse_content(_HANDLER_WITH_BUS_ARG, "src/MessageHandler/BazHandler.php")
+    handlers, _, _ = messenger_map._parse_content(_HANDLER_WITH_BUS_ARG, "src/MessageHandler/BazHandler.php")
     assert len(handlers) == 1
     assert handlers[0]["message_fqcn"] == "App\\Message\\BazMessage"
 
 
 def test_producer_detection_and_event_exclusion():
-    _, producers = messenger_map._parse_content(_PRODUCER, "src/Controller/SomeController.php")
+    _, producers, _ = messenger_map._parse_content(_PRODUCER, "src/Controller/SomeController.php")
     foo = [p for p in producers if p["message_short"] == "FooMessage"]
     assert len(foo) == 2, "both dispatch + dispatchAfterCurrentBus should be found"
     assert {p["via"] for p in foo} == {"dispatch", "dispatchAfterCurrentBus"}
@@ -152,7 +146,7 @@ def test_parse_level_filter_drops_event_but_keeps_message():
     """End-to-end over synthetic files: the event producer is filtered out at
     the aggregation layer, the message producer is kept and marked unhandled."""
     # Simulate aggregation the way parse() does, without touching the repo.
-    handlers, producers = messenger_map._parse_content(_PRODUCER, "src/Controller/SomeController.php")
+    handlers, producers, _ = messenger_map._parse_content(_PRODUCER, "src/Controller/SomeController.php")
     handled = {h["message_fqcn"] for h in handlers}
     kept = [
         p for p in producers

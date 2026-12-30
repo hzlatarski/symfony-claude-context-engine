@@ -52,18 +52,24 @@ def _hit_key(channel: str, raw: dict[str, Any]) -> str:
     return f"{channel}::{raw.get('slug', '')}"
 
 
+def _symbols(raw: dict[str, Any]) -> list[str]:
+    """The index stores a chunk's symbols as one comma-joined string."""
+    return [name for name in (raw.get("symbols") or "").split(",") if name]
+
+
 def _to_hit(channel: str, raw: dict[str, Any], cid: str, score: float) -> Hit:
     if channel == "code":
+        symbols = _symbols(raw)
         return Hit(
             id=cid,
             source="code",
             category=None,
             path=raw.get("path", ""),
-            title=(raw.get("symbols") or ["?"])[0] if raw.get("symbols") else raw.get("path", ""),
+            title=symbols[0] if symbols else raw.get("path", ""),
             snippet=raw.get("preview", ""),
             full_body=None,
             score=score,
-            symbols=list(raw.get("symbols") or []),
+            symbols=symbols,
             metadata={},
         )
     # article or daily — both come from _slim_hit so have {slug, title, snippet, distance, metadata}

@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 import ingest
+import kb_writer
 import utils
 
 
@@ -20,10 +21,8 @@ def test_recordit_observations_survive_sparse_input_or_failed_repair(tmp_path, m
     concepts = tmp_path / "concepts"
     concepts.mkdir()
     for name, path in dict(KNOWLEDGE_DIR=tmp_path, CONCEPTS_DIR=concepts,
-                           CONNECTIONS_DIR=tmp_path/"connections", AGENTS_FILE=source,
-                           COMPILED_TRUTH_FILE=tmp_path/"compiled-truth.md").items():
+                           CONNECTIONS_DIR=tmp_path/"connections", AGENTS_FILE=source).items():
         monkeypatch.setattr(ingest, name, path)
-    monkeypatch.setattr(ingest, "read_wiki_index", lambda **kw: "")
     monkeypatch.setattr(ingest.dedup, "similar_to_text", lambda *a, **k: [])
     saved = {"ingested_sources": {}}
     monkeypatch.setattr(ingest, "update_state", lambda fn: fn(saved))
@@ -33,7 +32,7 @@ def test_recordit_observations_survive_sparse_input_or_failed_repair(tmp_path, m
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr(ingest.subprocess, "run", no_credit)
+    monkeypatch.setattr(kb_writer.subprocess, "run", no_credit)
     group = utils.SourceGroup(id="calls", type="markdown", include=[], exclude=[],
                               category="calls", description="recorded calls")
     _, ok = asyncio.run(ingest.ingest_source_file(group, source, {"ingested_sources": {}}))
@@ -56,10 +55,8 @@ def run_case(tmp_path, monkeypatch, outcome, first_credit='metadata'):
     schema = tmp_path / 'AGENTS.md'
     schema.write_text('Facts require source anchors.', encoding='utf-8')
     for name, path in [('CONCEPTS_DIR', concepts), ('CONNECTIONS_DIR', knowledge/'connections'),
-                       ('KNOWLEDGE_DIR', knowledge), ('AGENTS_FILE', schema),
-                       ('COMPILED_TRUTH_FILE', knowledge/'compiled-truth.md')]:
+                       ('KNOWLEDGE_DIR', knowledge), ('AGENTS_FILE', schema)]:
         monkeypatch.setattr(ingest, name, path)
-    monkeypatch.setattr(ingest, 'read_wiki_index', lambda **kw: 'existing article')
     monkeypatch.setattr(ingest.dedup, 'similar_to_text', lambda *a, **k: [])
     monkeypatch.setattr(ingest.dedup, 'format_preflight_block', lambda *a, **k: '')
     saved = {'ingested_sources': {}}
@@ -72,6 +69,8 @@ def run_case(tmp_path, monkeypatch, outcome, first_credit='metadata'):
         calls.append((list(argv), kwargs))
         if outcome == 'cli_error':
             return subprocess.CompletedProcess(argv, 1, '', 'authentication error')
+        if outcome == 'usage_limit':
+            return subprocess.CompletedProcess(argv, 1, "You've hit your limit", '')
         if len(calls) == 1:
             # The observed failure: metadata credits the new ID but the claim does not.
             article.write_text('---\nsources: ["'+expected+'"]\n---\n'
@@ -81,6 +80,10 @@ def run_case(tmp_path, monkeypatch, outcome, first_credit='metadata'):
                 misplaced = '[src:'+expected+']'
                 if first_credit == 'timeline':
                     content = truth + '\n## Timeline\n- Imported duplicate '+misplaced+'\n'
+                elif first_credit == 'log':
+                    content = truth
+                    (knowledge/'log.md').write_text(
+                        '## [2026-12-30T10:00:00] ingest | duplicate.md\n', encoding='utf-8')
                 elif first_credit == 'synthesized':
                     content = truth + '\n### Synthesized\n- An inference '+misplaced+'\n'
                 else:
@@ -98,7 +101,7 @@ def run_case(tmp_path, monkeypatch, outcome, first_credit='metadata'):
             raise subprocess.TimeoutExpired(argv, 600)
         return subprocess.CompletedProcess(argv, 0, 'done', '')
 
-    monkeypatch.setattr(ingest.subprocess, 'run', fake_run)
+    monkeypatch.setattr(kb_writer.subprocess, 'run', fake_run)
     group = utils.SourceGroup(id='calls', type='markdown', include=[], exclude=[],
                               category='calls', description='recorded calls')
     _, ok = asyncio.run(ingest.ingest_source_file(group, source, state))
@@ -131,7 +134,7 @@ def test_cli_authentication_failure_is_not_retried_as_citation_repair(tmp_path, 
     assert not state['ingested_sources']
 
 
-@pytest.mark.parametrize('first_credit', ['timeline', 'synthesized', 'frontmatter'])
+@pytest.mark.parametrize('first_credit', ['timeline', 'synthesized', 'frontmatter', 'log'])
 @pytest.mark.parametrize('outcome', ['repair', 'no_repair'])
 def test_invalid_provenance_needs_observed_claim_repair(tmp_path, monkeypatch, first_credit, outcome):
     ok, state, saved, calls, _ = run_case(tmp_path, monkeypatch, outcome, first_credit)
@@ -139,3 +142,46 @@ def test_invalid_provenance_needs_observed_claim_repair(tmp_path, monkeypatch, f
     assert ok == (outcome == 'repair')
     assert bool(state['ingested_sources']) == ok
     assert bool(saved['ingested_sources']) == ok
+
+
+def test_usage_limit_stops_the_batch_without_a_repair_attempt(tmp_path, monkeypatch):
+    with pytest.raises(kb_writer.UsageLimitReached):
+        run_case(tmp_path, monkeypatch, 'usage_limit')
+
+
+def test_file_option_ignores_other_pending_and_given_up_sources(tmp_path, monkeypatch, capsys):
+    group = utils.SourceGroup(id='calls', type='markdown', include=[], exclude=[],
+                              category='calls', description='recorded calls')
+    wanted, other = tmp_path / 'wanted.md', tmp_path / 'other.md'
+    monkeypatch.setattr(ingest, 'update_state', lambda fn: {'ingested_sources': {}})
+    monkeypatch.setattr(ingest, 'load_sources_config', lambda: [group])
+    monkeypatch.setattr(ingest, 'collect_files_to_ingest',
+                        lambda *a, **k: ([(group, wanted), (group, other)], ['calls/gave-up.md']))
+
+    def run(*names):
+        argv = ['ingest.py', '--source', 'calls', '--dry-run']
+        for name in names:
+            argv += ['--file', name]
+        monkeypatch.setattr(ingest.sys, 'argv', argv)
+        ingest.main()
+        return capsys.readouterr().out
+
+    out = run('wanted.md')
+    assert 'wanted.md' in out and 'other.md' not in out
+    assert 'up to date' in run('unrelated.md'), 'a call that gave up earlier is not this one'
+    with pytest.raises(SystemExit):
+        run('gave-up.md')
+
+
+@pytest.mark.parametrize('argv', [
+    ['--file', 'a.md'],
+    ['--local-call'],
+    ['--local-call', '--source', 'calls'],
+    ['--local-call', '--source', 'knowledge', '--file', 'a.md'],
+])
+def test_options_that_need_each_other_are_refused_before_any_work(monkeypatch, argv):
+    monkeypatch.setattr(ingest, '_run', lambda args: pytest.fail('must not start'))
+    monkeypatch.setattr(ingest.sys, 'argv', ['ingest.py', *argv])
+    with pytest.raises(SystemExit) as stopped:
+        ingest.main()
+    assert stopped.value.code == 2

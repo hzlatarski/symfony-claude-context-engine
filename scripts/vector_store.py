@@ -38,6 +38,8 @@ from config import CHROMA_COLLECTION_DAILY
 _lock = chroma_client.lock
 _log = logging.getLogger(__name__)
 CHROMA_UPSERT_BATCH_SIZE = 256
+# Extra hits fetched so quarantined ones can be dropped after the query.
+_QUARANTINE_MARGIN = 10
 
 
 def _get_client():
@@ -55,15 +57,19 @@ def articles_collection(client: Any = None, create: bool = True):
     """
     client = client or _get_client()
     name = config.articles_collection_name()
-    kwargs: dict[str, Any] = {}
-    if config.active_embedder() != config.EMBEDDER_MINILM:
-        kwargs["embedding_function"] = embedder.GemmaChromaEmbeddingFunction()
+    embedding_function = (
+        embedder.SharedMiniLM()
+        if config.active_embedder() == config.EMBEDDER_MINILM
+        else embedder.GemmaChromaEmbeddingFunction()
+    )
     if create:
         return client.get_or_create_collection(
-            name=name, metadata={"hnsw:space": "cosine"}, **kwargs
+            name=name,
+            metadata={"hnsw:space": "cosine"},
+            embedding_function=embedding_function,
         )
     try:
-        return client.get_collection(name, **kwargs)
+        return client.get_collection(name, embedding_function=embedding_function)
     except Exception as exc:
         if "does not exist" not in str(exc).lower() and "notfound" not in type(exc).__name__.lower():
             raise
@@ -103,6 +109,7 @@ def _daily_collection():
     return _get_client().get_or_create_collection(
         name=CHROMA_COLLECTION_DAILY,
         metadata={"hnsw:space": "cosine"},
+        embedding_function=embedder.SharedMiniLM(),
     )
 
 
@@ -415,6 +422,60 @@ def delete_chunks_for_daily(source_file: str) -> None:
         _daily_collection().delete(where={"source_file": {"$eq": source_file}})
 
 
+def article_conditions(
+    min_confidence: float | None,
+    type_filter: str | None,
+    zone_filter: str | None,
+) -> list[dict[str, Any]]:
+    """Chroma conditions for the caller's filters, without the quarantine one."""
+    conditions: list[dict[str, Any]] = []
+    if min_confidence is not None:
+        conditions.append({"confidence": {"$gte": float(min_confidence)}})
+    if type_filter is not None:
+        conditions.append({"type": {"$eq": type_filter}})
+    if zone_filter is not None:
+        conditions.append({"zone": {"$eq": zone_filter}})
+    return conditions
+
+
+def query_article_collection(
+    collection: Any,
+    query: str,
+    limit: int,
+    conditions: list[dict[str, Any]],
+    include_quarantined: bool,
+    quarantine: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Nearest zones in ``collection``, without quarantined ones by default.
+
+    ``quarantine`` is the current list of quarantined slugs. Without it (another
+    project's collection) the flag stored with each vector decides; that one is
+    as old as the vector, because flagging an article does not embed it again.
+
+    ``quarantined == False`` matches nearly every row, and Chroma lists all
+    matching rows before it searches: 0.5-1.1 s against 15 ms on 3,270 zones.
+    So ask for a few extra hits and drop the quarantined ones here. Only when
+    that leaves too few does the exact, slow filter run.
+    """
+    fetch = limit if include_quarantined else limit + _QUARANTINE_MARGIN
+    hits = _flatten_results(collection.query(
+        query_texts=[query], n_results=fetch, where=_and_or_single(conditions),
+    ))
+    if include_quarantined:
+        return hits
+    if quarantine is None:
+        allowed = [hit for hit in hits if hit["metadata"].get("quarantined") is False]
+        exact: dict[str, Any] = {"quarantined": {"$eq": False}}
+    else:
+        allowed = [hit for hit in hits if hit["metadata"].get("slug") not in quarantine]
+        exact = {"slug": {"$nin": sorted(quarantine)}}
+    if len(allowed) >= limit or len(hits) < fetch:
+        return allowed[:limit]
+    return _flatten_results(collection.query(
+        query_texts=[query], n_results=limit, where=_and_or_single([exact, *conditions]),
+    ))
+
+
 def search_articles(
     query: str,
     limit: int = 5,
@@ -424,16 +485,9 @@ def search_articles(
     include_quarantined: bool = False,
 ) -> list[dict[str, Any]]:
     """Semantic search over curated articles with metadata filters."""
-    conditions: list[dict[str, Any]] = []
-    if not include_quarantined:
-        conditions.append({"quarantined": {"$eq": False}})
-    if min_confidence is not None:
-        conditions.append({"confidence": {"$gte": float(min_confidence)}})
-    if type_filter is not None:
-        conditions.append({"type": {"$eq": type_filter}})
-    if zone_filter is not None:
-        conditions.append({"zone": {"$eq": zone_filter}})
+    from utils import load_contradictions
 
+    quarantine = load_contradictions(config.KNOWLEDGE_DIR / "contradictions.json")
     with _lock:
         try:
             collection = articles_collection(create=False)
@@ -443,12 +497,24 @@ def search_articles(
                 _missing_warned.add(name)
                 _log.warning("%s Searching with BM25 only until then.", exc)
             return []
-        result = collection.query(
-            query_texts=[query],
-            n_results=limit,
-            where=_and_or_single(conditions),
+        return query_article_collection(
+            collection,
+            query,
+            limit,
+            article_conditions(min_confidence, type_filter, zone_filter),
+            include_quarantined,
+            quarantine,
         )
-    return _flatten_results(result)
+
+
+def _date_conditions(date_from: str | None, date_to: str | None) -> list[dict[str, Any]]:
+    """Range conditions on the ``date_int`` field that the chunk writers add."""
+    conditions: list[dict[str, Any]] = []
+    for value, operator in ((date_from, "$gte"), (date_to, "$lte")):
+        bound = _iso_to_date_int(value) if value else None
+        if bound is not None:
+            conditions.append({"date_int": {operator: bound}})
+    return conditions
 
 
 def search_daily(
@@ -462,21 +528,11 @@ def search_daily(
     date_from / date_to are YYYY-MM-DD strings; filtering happens against
     the int-encoded `date_int` metadata field that upsert_chunk injects.
     """
-    conditions: list[dict[str, Any]] = []
-    if date_from:
-        lower = _iso_to_date_int(date_from)
-        if lower is not None:
-            conditions.append({"date_int": {"$gte": lower}})
-    if date_to:
-        upper = _iso_to_date_int(date_to)
-        if upper is not None:
-            conditions.append({"date_int": {"$lte": upper}})
-
     with _lock:
         result = _daily_collection().query(
             query_texts=[query],
             n_results=limit,
-            where=_and_or_single(conditions),
+            where=_and_or_single(_date_conditions(date_from, date_to)),
         )
     return _flatten_results(result)
 
@@ -491,19 +547,9 @@ def search_daily_exact(
     if not query.strip():
         return []
 
-    conditions: list[dict[str, Any]] = []
-    if date_from:
-        lower = _iso_to_date_int(date_from)
-        if lower is not None:
-            conditions.append({"date_int": {"$gte": lower}})
-    if date_to:
-        upper = _iso_to_date_int(date_to)
-        if upper is not None:
-            conditions.append({"date_int": {"$lte": upper}})
-
     with _lock:
         result = _daily_collection().get(
-            where=_and_or_single(conditions),
+            where=_and_or_single(_date_conditions(date_from, date_to)),
             where_document={"$contains": query},
             limit=limit,
             include=["documents", "metadatas"],

@@ -19,32 +19,54 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from filelock import FileLock
 
+from utils import atomic_write_text
+
 STATE_FILE = Path(__file__).resolve().parent / "flush-cursors.json"
 
-# Cap the number of sessions tracked so last-flush.json cannot grow without
+# Cap the number of sessions tracked so the cursor file cannot grow without
 # bound. Sessions are pruned oldest-first by their recorded cursor write order.
-MAX_TRACKED_SESSIONS = 50
+# A pruned session that comes back is summarized again from its first turn, so
+# the cap is far above what a busy project uses in a few weeks (~40 KB of JSON).
+MAX_TRACKED_SESSIONS = 500
 
 
 def _load_state(state_file: Path | None = None) -> dict:
+    """The cursor file's content; raises ``OSError`` when it cannot be read.
+
+    An unreadable file is not an empty one: ``save_cursor`` would write the
+    empty state back, and every other session would be summarized again from its
+    first turn. On Windows a read can fail for a moment while the file is being
+    replaced, so it is tried more than once.
+    """
     path = state_file or STATE_FILE
-    if not path.exists():
-        return {}
+    for wait in (0.05, 0.1, 0.2, None):
+        try:
+            raw = path.read_bytes()
+            break
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            if wait is None:
+                raise
+            time.sleep(wait)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+        data = json.loads(raw)
+    except ValueError:
+        return {}  # every write is atomic, so there is nothing left to save
     return data if isinstance(data, dict) else {}
 
 
 def load_cursor(session_id: str, state_file: Path | None = None) -> int:
-    """Return how many transcript turns ``session_id`` has already flushed."""
+    """Return how many transcript turns ``session_id`` has already flushed.
+
+    Raises ``OSError`` when the cursor file exists but cannot be read.
+    """
     cursors = _load_state(state_file).get("turn_cursors", {})
     if not isinstance(cursors, dict):
         return 0
@@ -97,15 +119,4 @@ def save_cursor(session_id: str, cursor: int, state_file: Path | None = None) ->
                 del cursors[stale]
 
         state["turn_cursors"] = cursors
-
-        tmp = path.with_suffix(f".json.tmp{os.getpid()}")
-        try:
-            with tmp.open("w", encoding="utf-8", newline="\n") as handle:
-                json.dump(state, handle)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, path)
-        except OSError:
-            tmp.unlink(missing_ok=True)
-            raise
+        atomic_write_text(path, json.dumps(state) + "\n")

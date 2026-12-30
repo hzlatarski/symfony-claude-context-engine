@@ -177,3 +177,54 @@ class TestReindexSingle:
         state = load_state()
         rel = str(php.relative_to(config.PROJECT_ROOT)).replace("\\", "/")
         assert rel in state.get("codebase_hashes", {})
+
+
+class TestScope:
+    def test_project_may_live_in_a_folder_with_an_excluded_name(self, isolated, monkeypatch):
+        import config
+        from index_codebase import is_source_file, list_source_files
+
+        root = isolated / "var" / "public" / "app"
+        monkeypatch.setattr(config, "PROJECT_ROOT", root)
+        for rel in ("src/A.php", "src/vendor/B.php", "assets/app.js", "assets/controllers/c_controller.js"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("x", encoding="utf-8")
+
+        found = [path.relative_to(root).as_posix() for _type, path in list_source_files()]
+
+        assert found == ["src/A.php", "assets/controllers/c_controller.js"]
+        for path in root.rglob("*.*"):
+            assert is_source_file(path) == (path.relative_to(root).as_posix() in found)
+
+    def test_unreadable_file_does_not_stop_the_others(self, isolated, monkeypatch):
+        import config
+        import index_codebase
+        import utils
+
+        src = config.PROJECT_ROOT / "src"
+        src.mkdir()
+        (src / "Z.php").write_text("<?php class Z {}", encoding="utf-8")
+        gone = src / "Gone.php"
+        real = index_codebase.list_source_files
+        monkeypatch.setattr(index_codebase, "list_source_files", lambda: [("php", gone), *real()])
+        done = []
+
+        assert index_codebase.reindex_all(progress_callback=lambda n, total, rel: done.append((n, rel))) == (1, 1)
+        assert done == [(1, "src/Gone.php"), (2, "src/Z.php")]
+        assert list(utils.load_state()["codebase_hashes"]) == ["src/Z.php"]
+
+
+def test_watcher_reacts_to_all_article_folders_and_source_files_only(isolated, monkeypatch):
+    import config
+    import watch
+
+    monkeypatch.setattr(config, "KNOWLEDGE_DIR", isolated / "knowledge")
+    (config.PROJECT_ROOT / "src").mkdir()
+    kinds = {
+        config.KNOWLEDGE_DIR / "connections" / "a.md": "article",
+        config.KNOWLEDGE_DIR / "daily" / "2026-01-01.md": "daily",
+        config.KNOWLEDGE_DIR / "research" / "a.md": None,
+        config.PROJECT_ROOT / "src" / "Deleted.php": "codebase",
+        config.PROJECT_ROOT / "assets" / "app.js": None,
+    }
+    assert {path: watch._classify(path) for path in kinds} == kinds

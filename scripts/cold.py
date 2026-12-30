@@ -39,15 +39,14 @@ whether to merge-and-delete or restore. Store shape
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
-from uuid import uuid4
 
 try:
-    from scripts import config
+    from scripts import config, json_store
 except ImportError:  # pragma: no cover - exercised only via CLI entrypoint
     import config
+    import json_store
 
 
 def _cold_file(path: Path | None = None) -> Path:
@@ -106,21 +105,11 @@ def load_cold(path: Path | None = None) -> set[str]:
 
 
 def _save(records: dict[str, dict], path: Path | None = None) -> None:
-    """Persist the cold archive atomically (temp-file + rename)."""
-    target = _cold_file(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    data = {
+    """Persist the cold archive atomically."""
+    json_store.save(_cold_file(path), {
         "cold": {slug: records[slug] for slug in sorted(records)},
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    }
-    # PID + per-write uuid so two writers never share a temp path and clobber
-    # each other's half-written bytes before the atomic rename. (The unlocked
-    # read-modify-write still assumes a single writer — one maintain run at a
-    # time — exactly like utils.save_contradictions; concurrent markers can
-    # lose a union, but the file can never be left corrupt.)
-    tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid4().hex}.tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(target)
+    })
 
 
 def _audit(action: str, slug: str, detail: str) -> None:
@@ -159,11 +148,12 @@ def mark_cold(
     slug = slug.removesuffix(".md")
     if now is None:
         now = config.now_iso()
-    records = load_cold_records(path)
-    if slug in records:
-        return False
-    records[slug] = {"reason": reason, "at": now, "by": by}
-    _save(records, path)
+    with json_store.writing(_cold_file(path)):
+        records = load_cold_records(path)
+        if slug in records:
+            return False
+        records[slug] = {"reason": reason, "at": now, "by": by}
+        _save(records, path)
     if audit:
         _audit("mark", slug, reason)
     return True
@@ -176,11 +166,12 @@ def restore(slug: str, *, path: Path | None = None, audit: bool = True) -> bool:
     cold to begin with.
     """
     slug = slug.removesuffix(".md")
-    records = load_cold_records(path)
-    if slug not in records:
-        return False
-    del records[slug]
-    _save(records, path)
+    with json_store.writing(_cold_file(path)):
+        records = load_cold_records(path)
+        if slug not in records:
+            return False
+        del records[slug]
+        _save(records, path)
     if audit:
         _audit("restore", slug, "")
     return True

@@ -2,9 +2,9 @@
 
 Why a singleton:
   The faster-whisper WhisperModel loads ~150-500MB of weights depending
-  on the size tier and takes 3-5s to initialize. We want the viewer to
-  pay that cost once at startup (see preload_model below), and every
-  subsequent transcription to reuse the same instance.
+  on the size tier and takes 3-5s to initialize. The viewer pays that once,
+  when its voice page is first opened (see preload_model below), and every
+  subsequent transcription reuses the same instance.
 
 Why sync:
   faster-whisper is CPU-bound inside C++ via CTranslate2 — async buys
@@ -49,8 +49,7 @@ def _get_model():
 
 
 def preload_model() -> None:
-    """Eagerly load the model. Call at viewer startup to avoid
-    paying the 3-5s cold-start cost on the first user request."""
+    """Load the model now, so the first transcription does not wait for it."""
     _get_model()
 
 

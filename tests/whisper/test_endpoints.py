@@ -42,7 +42,7 @@ def client(monkeypatch, tmp_path):
 
     from viewer import create_app
     app = create_app(knowledge_dir=tmp_path)
-    return TestClient(app, raise_server_exceptions=False)
+    return TestClient(app, raise_server_exceptions=False, base_url="http://127.0.0.1:9000")
 
 
 def test_get_whisper_page_returns_html(client):
@@ -115,19 +115,34 @@ def test_post_re_enhance_invalid_scope_override_returns_422(client):
     assert resp.status_code == 422
 
 
-def test_viewer_startup_preloads_whisper_model(monkeypatch, tmp_path):
-    """When the viewer boots, whisper.transcribe.preload_model is called."""
-    from unittest.mock import MagicMock
+def test_the_speech_model_loads_with_the_voice_page_not_with_the_viewer(monkeypatch, tmp_path):
+    """It costs seconds and hundreds of MB; most visits only read articles."""
+    import threading
+
     import whisper.transcribe as t
 
-    preload_mock = MagicMock()
-    monkeypatch.setattr(t, "preload_model", preload_mock)
+    loads: list[int] = []
+    loaded = threading.Event()
+
+    def preload():
+        loads.append(1)
+        loaded.set()
+
+    monkeypatch.setattr(t, "preload_model", preload)
 
     from viewer import create_app
-    app = create_app(knowledge_dir=tmp_path)
+    with TestClient(create_app(knowledge_dir=tmp_path), base_url="http://127.0.0.1:9000") as client:
+        assert not loads
+        client.get("/whisper")
+        assert loaded.wait(5)
+        client.get("/whisper")
+    assert len(loads) == 1
 
-    # Trigger FastAPI startup handlers
-    with TestClient(app):
-        pass
 
-    assert preload_mock.called
+def test_the_voice_page_may_call_its_own_endpoint(client):
+    resp = client.post(
+        "/api/whisper/re-enhance",
+        json={"transcript": "hi", "mode": "rewrite"},
+        headers={"origin": "http://127.0.0.1:9000", "sec-fetch-site": "same-origin"},
+    )
+    assert resp.status_code == 200
