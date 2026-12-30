@@ -6,10 +6,9 @@ knowledge base. This closes that gap without adding a second retrieval
 stack: a PDF becomes text, and everything downstream — dedup pre-flight,
 the ingest prompt, ``[src:]`` anchors, checkpointing — works unchanged.
 
-**No hard dependency.** The compiler is MIT; PyMuPDF is AGPL-or-commercial.
-Forcing it on every install would impose a licence nobody asked for, and
-would grow the footprint for the majority who never ingest a PDF. So the
-extractor is a preference chain over libraries you opt into:
+**PyMuPDF is opt-in.** The compiler is MIT; PyMuPDF is AGPL-or-commercial.
+Forcing it on every install would impose a licence nobody asked for. So the
+extractor is a preference chain, and only the second one is a dependency:
 
 1. ``pymupdf4llm`` — best output: real markdown with headings and tables.
    Install ``pymupdf4llm`` (pulls PyMuPDF, **AGPL-3.0** unless you hold a
@@ -100,7 +99,7 @@ def _select_extractor():
     raise RuntimeError(
         "PDF ingestion needs an extractor and none is installed. Choose one:\n"
         "  uv add pymupdf4llm   # best output (markdown, tables) — AGPL-3.0\n"
-        "  uv add pypdf         # plain text only — BSD, pure Python"
+        "  uv sync              # installs pypdf: plain text only — BSD, pure Python"
     )
 
 

@@ -67,8 +67,7 @@ def test_an_untouched_crlf_article_is_no_proof(kb, monkeypatch) -> None:
     assert state["ingested_daily"] == {} and state["ingested_sources"] == {}
 
 
-def test_an_ingest_that_only_extends_the_build_log_does_not_count(kb, monkeypatch) -> None:
-    """Unlike compile: RecordIt finds a call through the claims that cite it."""
+def test_an_ingest_that_only_extends_the_build_log_counts(kb, monkeypatch) -> None:
     group, source = _source(kb)
 
     def run(*_args, **_kwargs):
@@ -78,7 +77,7 @@ def test_an_ingest_that_only_extends_the_build_log_does_not_count(kb, monkeypatc
 
     monkeypatch.setattr(subprocess, "run", run)
 
-    assert asyncio.run(ingest.ingest_source_file(group, source, {"ingested_sources": {}}))[1] is False
+    assert asyncio.run(ingest.ingest_source_file(group, source, {"ingested_sources": {}}))[1] is True
 
 
 @pytest.mark.parametrize(("added", "credited"), [

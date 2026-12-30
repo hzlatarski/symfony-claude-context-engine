@@ -30,7 +30,10 @@ from kb_writer import (
     article_catalog,
     article_schema,
     articles_snapshot,
+    articles_written_for,
+    build_log_credits,
     knowledge_writer_lock,
+    read_build_log,
     run_agent,
 )
 from source_handlers import get_handler
@@ -157,15 +160,16 @@ def _articles_snapshot() -> dict[str, str | None]:
 
 
 def _articles_written_for(before: dict[str, str | None], rel_source: str) -> bool:
+    return articles_written_for(before, (CONCEPTS_DIR, CONNECTIONS_DIR), rel_source)
+
+
+def _claims_written_for(before: dict[str, str | None], rel_source: str) -> bool:
     """True if an article changed *and* an Observed claim in it credits ``rel_source``.
 
-    Stricter than ``kb_writer.articles_written_for``, which accepts the anchor
-    anywhere: RecordIt finds and removes a call through the claims that cite it,
-    so a citation in the metadata, the Timeline or a Synthesized claim cannot
-    complete an ingestion. For the same reason an entry in log.md is no proof.
-    An article in a subfolder is no proof either: neither the search index nor
-    RecordIt's removal reads one. An article that was unreadable before the run
-    proves nothing.
+    The proof for a group with ``strict_proof``. A citation in the metadata, the
+    Timeline or a Synthesized claim does not count, and neither does an article
+    in a subfolder, which the search index does not read. An article that was
+    unreadable before the run proves nothing.
     """
     anchor = f"[src:{rel_source}]"
     for path, digest in _articles_snapshot().items():
@@ -247,6 +251,26 @@ def write_call_record(path, call):
                 f"- Articles created: [[{slug}]] (local recording evidence)\n")
 
 
+def _repair_request(before: dict[str, str | None], rel_source: str) -> str:
+    """What a second run is told when the first one left out the citation."""
+    changed = [agent_path(Path(path), KNOWLEDGE_DIR)
+               for path, article_hash in _articles_snapshot().items()
+               if before.get(path) != article_hash]
+    return f"""
+
+## Automatic citation-repair request
+
+The previous invocation exited successfully but validation found no changed article
+crediting this exact source: [src:{rel_source}]. Changed articles: {', '.join(changed) or '(none)'}.
+Read those articles and the original source document above. If this is a duplicate
+source, append [src:{rel_source}] to existing Observed claims that this source
+actually supports, keeping all previous anchors and facts. Do not create duplicate
+claims. YAML source lists, Timeline mentions, touching files or unrelated edits are
+not sufficient. Do not invent facts or add citations to unsupported claims. Use
+the same restricted tools and article paths to complete the original task.
+"""
+
+
 async def ingest_source_file(
     group: SourceGroup,
     file_path: Path,
@@ -261,6 +285,7 @@ async def ingest_source_file(
     when no ingest can succeed right now.
     """
     before_snapshot = _articles_snapshot()
+    before_log = read_build_log(KNOWLEDGE_DIR)
 
     # Taken before the file is read: a source edited during the run must be
     # picked up again by the next one.
@@ -272,7 +297,7 @@ async def ingest_source_file(
         raise ValueError("Expected a RecordIt call export")
     if call and (call[4] or local_call):
         write_call_record(file_path, call)
-        if not _articles_written_for(before_snapshot, rel_source):
+        if not _claims_written_for(before_snapshot, rel_source):
             return 0.0, False
         return save_success(group, file_path, state, digest)
 
@@ -300,6 +325,14 @@ async def ingest_source_file(
     connections_rel = agent_path(CONNECTIONS_DIR, KNOWLEDGE_DIR, is_dir=True)
     index_rel = agent_path(KNOWLEDGE_DIR / "index.md", KNOWLEDGE_DIR)
     log_rel = agent_path(KNOWLEDGE_DIR / "log.md", KNOWLEDGE_DIR)
+
+    strict_rule = f"""\
+- A duplicate import with a different source ID still needs inline provenance.
+  If this source corroborates facts already in an article, append
+  `[src:{rel_source}]` to the existing supported Observed bullets, retaining their
+  earlier anchors. Do not duplicate the facts. Adding this source only to YAML
+  `sources` or Timeline does not complete ingestion. Never cite an unsupported claim.
+""" if group.strict_proof else ""
 
     prompt = f"""You are a knowledge compiler. Your job is to read a source document and
 extract knowledge into structured wiki articles.
@@ -413,12 +446,7 @@ architectural patterns.
    near-duplicate.
 
 ### Quality standards:
-- A duplicate import with a different source ID still needs inline provenance.
-  If this source corroborates facts already in an article, append
-  `[src:{rel_source}]` to the existing supported Observed bullets, retaining their
-  earlier anchors. Do not duplicate the facts. Adding this source only to YAML
-  `sources` or Timeline does not complete ingestion. Never cite an unsupported claim.
-- Every article must have complete YAML frontmatter (title, aliases, tags, sources,
+{strict_rule}- Every article must have complete YAML frontmatter (title, aliases, tags, sources,
   source_type, source_category, confidence, created, updated)
 - Every article must link to at least 2 other articles via [[wikilinks]]
 - Key Points section should have 3-5 bullet points
@@ -434,43 +462,32 @@ architectural patterns.
 - Append log at: {log_rel}
 """
 
-    first_prompt = prompt
-    for attempt in range(2):
-        # Auth, command and transport errors are not citation-repair requests.
-        if not run_agent(prompt, MODEL_INGEST, KNOWLEDGE_DIR):
-            return 0.0, False
+    if not run_agent(prompt, MODEL_INGEST, KNOWLEDGE_DIR):
+        return 0.0, False
 
-        # Exit 0 isn't proof of work, and recording the hash makes the file
-        # invisible to future runs. Keep the original snapshot across both
-        # attempts, so metadata-only and unrelated edits still prove nothing.
-        if _articles_written_for(before_snapshot, rel_source):
-            break
-        if attempt:
-            if call:
-                write_call_record(file_path, call)
-                if _articles_written_for(before_snapshot, rel_source):
-                    break
-            print(f"  Error: citation repair did not credit {rel_source} — "
-                  f"not marking {file_path.name} as ingested", file=sys.stderr)
-            return 0.0, False
-
-        changed = [agent_path(Path(p), KNOWLEDGE_DIR)
-                   for p, article_hash in _articles_snapshot().items()
-                   if before_snapshot.get(p) != article_hash]
-        print(f"  Retrying once to repair missing inline citation for {rel_source}")
-        prompt = first_prompt + f"""
-
-## Automatic citation-repair request
-
-The previous invocation exited successfully but validation found no changed article
-crediting this exact source: [src:{rel_source}]. Changed articles: {', '.join(changed) or '(none)'}.
-Read those articles and the original source document above. If this is a duplicate
-source, append [src:{rel_source}] to existing Observed claims that this source
-actually supports, keeping all previous anchors and facts. Do not create duplicate
-claims. YAML source lists, Timeline mentions, touching files or unrelated edits are
-not sufficient. Do not invent facts or add citations to unsupported claims. Use
-the same restricted tools and article paths to complete the original task.
-"""
+    # Exit 0 still isn't proof of work. Verify that the source left a trace in
+    # the knowledge base before recording the hash — recording it is what makes
+    # the file invisible to future runs.
+    if group.strict_proof:
+        proved = _claims_written_for(before_snapshot, rel_source)
+        if not proved:
+            print(f"  Retrying once to repair missing inline citation for {rel_source}")
+            prompt += _repair_request(before_snapshot, rel_source)
+            if not run_agent(prompt, MODEL_INGEST, KNOWLEDGE_DIR):
+                return 0.0, False
+            proved = _claims_written_for(before_snapshot, rel_source)
+        if not proved and call:
+            write_call_record(file_path, call)
+            proved = _claims_written_for(before_snapshot, rel_source)
+    else:
+        proved = _articles_written_for(before_snapshot, rel_source) or build_log_credits(
+            before_log, read_build_log(KNOWLEDGE_DIR), "ingest", file_path.name
+        )
+    if not proved:
+        print(f"  Error: claude CLI exited 0 but nothing credits "
+              f"{rel_source} — not marking {file_path.name} as ingested",
+              file=sys.stderr)
+        return 0.0, False
 
     return save_success(group, file_path, state, digest)
 

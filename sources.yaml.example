@@ -64,10 +64,9 @@ sources:
     category: external
     description: "External articles, research notes, web clippings"
 
-  # PDF sources. Needs an extractor library — neither is a hard dependency
-  # because most projects have no PDFs and PyMuPDF is AGPL:
-  #     uv add pymupdf4llm   # best output (markdown, headings, tables) — AGPL-3.0
-  #     uv add pypdf         # plain text only — BSD, pure Python
+  # PDF sources. pypdf (plain text, BSD) comes with the compiler. For markdown
+  # with headings and tables, add PyMuPDF, which is AGPL-3.0 or commercial:
+  #     uv add pymupdf4llm
   # Long documents are truncated at a page boundary to fit the ingest prompt;
   # raise MEMORY_COMPILER_PDF_MAX_CHARS (default 120000) to take more.
   # Scanned/image-only PDFs yield no text and fail loudly — OCR them first.
@@ -77,3 +76,9 @@ sources:
   #     - "sources/pdfs/*.pdf"
   #   category: research
   #   description: "Research papers and PDF documents"
+
+# Any group can also set `strict_proof: true`. A source then counts as ingested
+# only when a claim under "Observed" cites it; a mention in the frontmatter, the
+# timeline or log.md is not enough. If the first run leaves that citation out, a
+# second run is started to add it, so the option can cost one extra run per file.
+# Use it when something else looks up or removes notes by their source.

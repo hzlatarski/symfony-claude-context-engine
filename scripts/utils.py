@@ -333,6 +333,8 @@ class SourceGroup:
     exclude: list[str] = field(default_factory=list)
     category: str = ""
     description: str = ""
+    # Only an Observed claim that cites the source proves that it was ingested
+    strict_proof: bool = False
 
 
 def load_sources_config() -> list[SourceGroup]:
@@ -342,7 +344,11 @@ def load_sources_config() -> list[SourceGroup]:
 
     import yaml
 
-    raw = yaml.safe_load(SOURCES_FILE.read_text(encoding="utf-8"))
+    text = SOURCES_FILE.read_text(encoding="utf-8")
+    raw = yaml.safe_load(text)
+    # RecordIt writes its own sources.yaml. It finds and removes a call through
+    # the claims that cite it, so for its sources no weaker proof will do.
+    by_recordit = text.startswith("# Written by RecordIt")
     if not raw or not isinstance(raw, dict):
         return []
 
@@ -361,6 +367,7 @@ def load_sources_config() -> list[SourceGroup]:
             exclude=entry.get("exclude", []),
             category=entry.get("category", ""),
             description=entry.get("description", ""),
+            strict_proof=bool(entry.get("strict_proof", by_recordit)),
         ))
     return groups
 

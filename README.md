@@ -25,7 +25,7 @@ A long-term memory system for Claude Code, purpose-built for Symfony projects. S
 - 🕮 **[Multi-agent history mining](#multi-agent-history-mining)** — `scripts/import_agent_history.py` reads other agents' transcript stores (Codex `~/.codex/sessions`, other Claude Code projects `~/.claude/projects`) and normalizes each session into ingestible markdown under `knowledge/imported/<agent>/`. Zero LLM cost, idempotent, project-scoped by `cwd`. Closes the blind spot where work done outside *this* Claude Code project never reached the knowledge base. Adapter registry is the extension point for more agents.
 - 🪢 **[Wikilink backfill](#wikilink-backfill)** — `scripts/crosslink.py` scans every article for unlinked prose mentions of other articles' titles/aliases and weaves in `[[wikilinks]]` (appended to `### Related Concepts`, graph-safe against the path-based wikilink format). Pure Python, zero LLM cost, dry-run by default. Densifies the graph that feeds `compiled-truth.md` priority scoring, `get_unified_neighbors`, and the Leiden communities.
 - 🧭 **[Graph salience](#graph-salience)** — `scripts/salience.py` + the `get_salience` MCP tool rank the unified graph so you can find *what to ask about*: **hubs** (most connected), **brokers** (highest betweenness — removing one disconnects the graph), **bridges** (the *surprising connections*: an edge joining two communities that have almost no other link and whose endpoints share no common neighbour) and **orphans** (articles with degree ≤ 1 that neighbour- and community-based retrieval can never surface). `get_unified_neighbors` and `find_community` both need a node id you already know; this is the tool that gives you one. Pure graph structure, zero LLM cost.
-- 📄 **[PDF ingestion](#pdf-ingestion)** — `type: pdf` source groups feed PDFs through the same pipeline as markdown. The extractor is an opt-in preference chain (`pymupdf4llm` → `pypdf`), so no licence or install weight is imposed on projects that have no PDFs.
+- 📄 **[PDF ingestion](#pdf-ingestion)** — `type: pdf` source groups feed PDFs through the same pipeline as markdown. `pypdf` (plain text, BSD) is included; add `pymupdf4llm` for markdown with headings and tables. It is opt-in because PyMuPDF is AGPL-or-commercial.
 - 🗺 **[Graph exports](#graph-exports)** — `scripts/export_graph.py` serializes the unified knowledge graph to GraphML (Gephi/yEd), Neo4j Cypher, a self-contained interactive HTML viewer (vis-network), or raw JSON — for visualization beyond the Obsidian vault and MCP tools.
 - 🔁 **[Retrieval-outcome feedback](#retrieval-outcome-feedback)** — the one signal time-based decay can't capture: *was an article useful when retrieved?* The agent marks a retrieval `useful` / `dead_end` / `corrected` via `record_retrieval_outcome`; outcomes are recency-weighted and feed a `WEIGHT_FEEDBACK` axis in priority scoring. `reflect.py` digests them into `LESSONS.md`; contested articles surface in `kb_health`. Backward-compatible — unrated articles score neutral. (Graphify's `save-result`/`reflect`.)
 - 💬 **[Inline rationale nodes](#inline-rationale-nodes)** — the call-graph parser lifts `// WHY:` / `// HACK` / `// TODO` / `/** @deprecated */` comments out of `src/**/*.php` and attaches them to the annotated method/class as first-class `note:` graph nodes. Surfaced via `find_rationale` and in `get_file_deps`. Answers "where are the known hacks / deprecations?" and gives `trace_route` the *why* next to the *what*.
@@ -559,6 +559,7 @@ uv run python scripts/salience.py              # rank the graph → knowledge/SA
 uv run python scripts/export_graph.py --format graphml      # export unified graph (graphml|cypher|html|json)
 uv run python scripts/ingest.py                # compile source files → articles
 uv run python scripts/ingest.py --all          # force re-ingest (per-file hash checkpoint still saves rerun cost)
+uv run python scripts/ingest.py --source notes --file a.md  # only this file of the group (repeat --file for more)
 uv run python scripts/compile_truth.py         # regenerate compiled-truth.md (pure Python)
 uv run python scripts/query.py "question"      # ask the KB (uses Sonnet)
 
@@ -604,7 +605,9 @@ uv run python scripts/canary.py --dry-run      # list canaries without running
 
 ### `sources.yaml`
 
-See `sources.yaml.example`. Each source group has an `id`, `type` (`markdown`, or `pdf` with an [extractor installed](#pdf-ingestion)), glob `include` / `exclude` patterns, a category tag, and a description.
+See `sources.yaml.example`. Each source group has an `id`, `type` (`markdown` or [`pdf`](#pdf-ingestion)), glob `include` / `exclude` patterns, a category tag, and a description.
+
+`strict_proof: true` (optional, off by default) accepts a source as ingested only when an **Observed** claim cites it. A citation in the frontmatter, the timeline, a Synthesized claim or `log.md` is then not enough; one repair run is started to add it. Use it when another program finds or removes notes by the source they cite. It is on by itself in a `sources.yaml` that RecordIt wrote.
 
 ### Article Format
 
@@ -833,7 +836,7 @@ The ingest pipeline was markdown-only, so any PDF in a project — compliance do
 
 A PDF becomes text and everything downstream — dedup pre-flight, the ingest prompt, `[src:]` anchors, per-file hash checkpointing — works unchanged. There is no second retrieval stack and no API call.
 
-**Install an extractor.** Neither is a hard dependency: this project is MIT, PyMuPDF is AGPL-or-commercial, and most projects have no PDFs at all.
+**Two extractors.** `pypdf` is installed with the compiler. `pymupdf4llm` gives better text but stays opt-in: this project is MIT and PyMuPDF is AGPL-or-commercial.
 
 | Library | Output | Licence |
 |---|---|---|
@@ -841,11 +844,10 @@ A PDF becomes text and everything downstream — dedup pre-flight, the ingest pr
 | `pypdf` | plain text | BSD, pure Python |
 
 ```bash
-uv add pymupdf4llm    # preferred
-uv add pypdf          # lighter, permissive
+uv add pymupdf4llm    # optional, used instead of pypdf when present
 ```
 
-The best available is selected automatically; with neither installed you get an error naming both, not a silent empty ingest.
+The best available is selected automatically; with neither installed (an environment that was not synced) you get an error naming both, not a silent empty ingest.
 
 **Two guards**, because both failure modes are silent and expensive:
 

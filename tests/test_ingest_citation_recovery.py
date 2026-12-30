@@ -34,7 +34,7 @@ def test_recordit_observations_survive_sparse_input_or_failed_repair(tmp_path, m
 
     monkeypatch.setattr(kb_writer.subprocess, "run", no_credit)
     group = utils.SourceGroup(id="calls", type="markdown", include=[], exclude=[],
-                              category="calls", description="recorded calls")
+                              category="calls", description="recorded calls", strict_proof=True)
     _, ok = asyncio.run(ingest.ingest_source_file(group, source, {"ingested_sources": {}}))
     assert ok and len(calls) == (0 if sparse else 2)
     assert saved["ingested_sources"][f"calls/{mid}.md"]["hash"] == utils.file_hash(source)
@@ -44,7 +44,7 @@ def test_recordit_observations_survive_sparse_input_or_failed_repair(tmp_path, m
     assert ("Speaker: Start." in observed) == sparse
 
 
-def run_case(tmp_path, monkeypatch, outcome, first_credit='metadata'):
+def run_case(tmp_path, monkeypatch, outcome, first_credit='metadata', strict=True):
     knowledge = tmp_path / 'knowledge'
     concepts = knowledge / 'concepts'
     concepts.mkdir(parents=True)
@@ -103,7 +103,8 @@ def run_case(tmp_path, monkeypatch, outcome, first_credit='metadata'):
 
     monkeypatch.setattr(kb_writer.subprocess, 'run', fake_run)
     group = utils.SourceGroup(id='calls', type='markdown', include=[], exclude=[],
-                              category='calls', description='recorded calls')
+                              category='calls', description='recorded calls',
+                              strict_proof=strict)
     _, ok = asyncio.run(ingest.ingest_source_file(group, source, state))
     return ok, state, saved, calls, article
 
@@ -142,6 +143,36 @@ def test_invalid_provenance_needs_observed_claim_repair(tmp_path, monkeypatch, f
     assert ok == (outcome == 'repair')
     assert bool(state['ingested_sources']) == ok
     assert bool(saved['ingested_sources']) == ok
+
+
+@pytest.mark.parametrize(('first_credit', 'accepted'), [
+    ('timeline', True), ('synthesized', True), ('log', True),
+    ('metadata', False),  # a name in the YAML list alone is no citation for any group
+])
+def test_a_normal_group_takes_any_citation_and_never_runs_twice(tmp_path, monkeypatch, first_credit, accepted):
+    ok, state, _, calls, _ = run_case(tmp_path, monkeypatch, 'no_repair', first_credit, strict=False)
+    assert ok == accepted and len(calls) == 1
+    assert list(state['ingested_sources']) == (['calls/duplicate.md'] if accepted else [])
+    assert 'duplicate import' not in calls[0][1]['input'].lower()
+
+
+@pytest.mark.parametrize(('first_line', 'option', 'strict'), [
+    ('# Written by RecordIt. Do not edit.', '', True),
+    ('# Written by RecordIt. Do not edit.', 'strict_proof: false', False),
+    ('# My sources', '', False),
+    ('# My sources', 'strict_proof: true', True),
+])
+def test_only_recordit_or_the_option_asks_for_strict_proof(tmp_path, monkeypatch, first_line, option, strict):
+    config = tmp_path / 'sources.yaml'
+    config.write_text(f"""{first_line}
+sources:
+  - id: calls
+    type: markdown
+    include: ["*.md"]
+    {option}
+""", encoding='utf-8')
+    monkeypatch.setattr(utils, 'SOURCES_FILE', config)
+    assert [group.strict_proof for group in utils.load_sources_config()] == [strict]
 
 
 def test_usage_limit_stops_the_batch_without_a_repair_attempt(tmp_path, monkeypatch):
@@ -187,9 +218,9 @@ def test_article_in_a_subfolder_is_no_proof(tmp_path, monkeypatch):
     before = ingest._articles_snapshot()
     text = '## Truth\n\n### Observed\n\n- A fact [src:sources/calls/a.md]\n'
     (concepts / 'meetings' / 'a.md').write_text(text, encoding='utf-8')
-    assert not ingest._articles_written_for(before, 'sources/calls/a.md')
+    assert not ingest._claims_written_for(before, 'sources/calls/a.md')
     (concepts / 'a.md').write_text(text, encoding='utf-8')
-    assert ingest._articles_written_for(before, 'sources/calls/a.md')
+    assert ingest._claims_written_for(before, 'sources/calls/a.md')
 
 
 @pytest.mark.parametrize('argv', [
