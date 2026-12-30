@@ -168,8 +168,9 @@ def _claims_written_for(before: dict[str, str | None], rel_source: str) -> bool:
 
     The proof for a group with ``strict_proof``. A citation in the metadata, the
     Timeline or a Synthesized claim does not count, and neither does an article
-    in a subfolder, which the search index does not read. An article that was
-    unreadable before the run proves nothing.
+    in a subfolder, which the search index does not read. An article in the old
+    format, without a Truth section, counts as compiled truth reads it. One that
+    was unreadable before the run proves nothing.
     """
     anchor = f"[src:{rel_source}]"
     for path, digest in _articles_snapshot().items():
@@ -183,7 +184,8 @@ def _claims_written_for(before: dict[str, str | None], rel_source: str) -> bool:
             continue
         observed = (extract_zones(content).observed if extract_truth_section(content) is not None
                     else extract_fallback_truth(content))
-        if anchor in observed:
+        # A "## Notes" after the claims is no longer part of them
+        if anchor in re.split(r"^## ", observed, maxsplit=1, flags=re.M)[0]:
             return True
     return False
 
@@ -292,7 +294,8 @@ async def ingest_source_file(
     digest = file_hash(file_path)
     rel_source = f"sources/{group.id}/{file_path.name}"
 
-    call = recordit_call(group, file_path)
+    # Only for a group that asked for it: any other goes through the model.
+    call = recordit_call(group, file_path) if group.strict_proof or local_call else None
     if local_call and not call:
         raise ValueError("Expected a RecordIt call export")
     if call and (call[4] or local_call):

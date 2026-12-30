@@ -8,8 +8,8 @@ import kb_writer
 import utils
 
 
-@pytest.mark.parametrize("sparse", [True, False])
-def test_recordit_observations_survive_sparse_input_or_failed_repair(tmp_path, monkeypatch, sparse):
+@pytest.mark.parametrize(("sparse", "strict"), [(True, True), (False, True), (True, False)])
+def test_recordit_observations_survive_sparse_input_or_failed_repair(tmp_path, monkeypatch, sparse, strict):
     mid = "123456abcdef"
     source = tmp_path / (mid + ".md")
     transcript = "[00:00:01] Speaker: Start.\n" * (1 if sparse else 5)
@@ -34,8 +34,12 @@ def test_recordit_observations_survive_sparse_input_or_failed_repair(tmp_path, m
 
     monkeypatch.setattr(kb_writer.subprocess, "run", no_credit)
     group = utils.SourceGroup(id="calls", type="markdown", include=[], exclude=[],
-                              category="calls", description="recorded calls", strict_proof=True)
+                              category="calls", description="recorded calls", strict_proof=strict)
     _, ok = asyncio.run(ingest.ingest_source_file(group, source, {"ingested_sources": {}}))
+    if not strict:
+        assert not ok and len(calls) == 1, "a normal group always goes through the model"
+        assert not list(concepts.glob("*.md")) and not saved["ingested_sources"]
+        return
     assert ok and len(calls) == (0 if sparse else 2)
     assert saved["ingested_sources"][f"calls/{mid}.md"]["hash"] == utils.file_hash(source)
     observed = ingest.extract_zones(next(concepts.glob("*.md")).read_text(encoding="utf-8")).observed
@@ -161,6 +165,8 @@ def test_a_normal_group_takes_any_citation_and_never_runs_twice(tmp_path, monkey
     ('# Written by RecordIt. Do not edit.', 'strict_proof: false', False),
     ('# My sources', '', False),
     ('# My sources', 'strict_proof: true', True),
+    ('# Written by RecordIt. Do not edit.', 'strict_proof:', True),
+    ('# My sources', 'strict_proof: "false"', None),  # refused: a text is always "true" to Python
 ])
 def test_only_recordit_or_the_option_asks_for_strict_proof(tmp_path, monkeypatch, first_line, option, strict):
     config = tmp_path / 'sources.yaml'
@@ -172,6 +178,10 @@ sources:
     {option}
 """, encoding='utf-8')
     monkeypatch.setattr(utils, 'SOURCES_FILE', config)
+    if strict is None:
+        with pytest.raises(ValueError, match='calls: strict_proof'):
+            utils.load_sources_config()
+        return
     assert [group.strict_proof for group in utils.load_sources_config()] == [strict]
 
 
@@ -221,6 +231,16 @@ def test_article_in_a_subfolder_is_no_proof(tmp_path, monkeypatch):
     assert not ingest._claims_written_for(before, 'sources/calls/a.md')
     (concepts / 'a.md').write_text(text, encoding='utf-8')
     assert ingest._claims_written_for(before, 'sources/calls/a.md')
+
+
+def test_a_citation_after_the_claims_is_no_proof(tmp_path, monkeypatch):
+    monkeypatch.setattr(ingest, 'CONCEPTS_DIR', tmp_path)
+    monkeypatch.setattr(ingest, 'CONNECTIONS_DIR', tmp_path / 'connections')
+    (tmp_path / 'a.md').write_text(
+        '## Truth\n\n### Observed\n\n- A fact [src:sources/calls/old.md]\n\n'
+        '## Notes\n\n- Seen again [src:sources/calls/a.md]\n', encoding='utf-8')
+    assert not ingest._claims_written_for({}, 'sources/calls/a.md')
+    assert ingest._claims_written_for({}, 'sources/calls/old.md')
 
 
 @pytest.mark.parametrize('argv', [

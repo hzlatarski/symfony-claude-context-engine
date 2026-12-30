@@ -607,7 +607,7 @@ uv run python scripts/canary.py --dry-run      # list canaries without running
 
 See `sources.yaml.example`. Each source group has an `id`, `type` (`markdown` or [`pdf`](#pdf-ingestion)), glob `include` / `exclude` patterns, a category tag, and a description.
 
-`strict_proof: true` (optional, off by default) accepts a source as ingested only when an **Observed** claim cites it. A citation in the frontmatter, the timeline, a Synthesized claim or `log.md` is then not enough; one repair run is started to add it. Use it when another program finds or removes notes by the source they cite. It is on by itself in a `sources.yaml` that RecordIt wrote.
+`strict_proof: true` (optional, off by default) accepts a source as ingested only when an **Observed** claim cites it. A citation in the frontmatter, the timeline, a Synthesized claim or `log.md` is then not enough; one repair run is started to add it. Files that were ingested before you set it are not checked again; `ingest.py --all` does that. Use it when another program finds or removes notes by the source they cite. It is on by itself in a `sources.yaml` that RecordIt wrote.
 
 ### Article Format
 

@@ -360,6 +360,9 @@ def load_sources_config() -> list[SourceGroup]:
     for entry in raw.get("sources", []):
         if not entry.get("id") or not entry.get("type") or not entry.get("include"):
             continue
+        strict = entry.get("strict_proof")
+        if strict is not None and not isinstance(strict, bool):
+            raise ValueError(f"sources.yaml, group {entry['id']}: strict_proof must be true or false")
         groups.append(SourceGroup(
             id=entry["id"],
             type=entry["type"],
@@ -367,7 +370,7 @@ def load_sources_config() -> list[SourceGroup]:
             exclude=entry.get("exclude", []),
             category=entry.get("category", ""),
             description=entry.get("description", ""),
-            strict_proof=bool(entry.get("strict_proof", by_recordit)),
+            strict_proof=by_recordit if strict is None else strict,
         ))
     return groups
 
